@@ -81,12 +81,14 @@ static inline int32_t cal_sc(const mg_path_dst_t *dj, const mg_lchain_t *li, con
  * This runs between the backtrack and mg_gchain_gen().  It repeats the selection on the chains as they are (the ones
  * that pass mg_gchain_gen()'s filters, by span and score), to find the primary chains and the chains that will be
  * filtered (secondary, and under pri_ratio of their primary, or any secondary if those are not kept: best_n is then
- * given as 0).  Then, from each chain to be filtered and each group of
- * lchains the backtrack dropped, it takes the runs of consecutive lchains whose span on the query overlaps no primary
- * chain's span and no run taken before, and that pass the filters themselves, and makes each a chain of its own.  A
- * chain that gives up a run is removed (it was going to be filtered).  A run overlaps no primary chain, so it is one
- * itself, and no primary chain stops being one; in particular nothing inside the span of a primary chain (sequence
- * the chain inserts) is ever taken.
+ * given as 0).  The candidates are the groups of lchains the backtrack dropped, and those chains to be filtered that
+ * have no lchain overlapping a primary chain's span or a run taken before.  Such a chain is no alignment of anything
+ * a primary chain aligns; a chain to be filtered that does have an lchain under a primary chain is a competing
+ * alignment of that chain's sequence, counts against its mapping quality, and is left as it is.  From each candidate,
+ * best first, the runs of consecutive lchains whose span on the query overlaps no primary chain's span and no run
+ * taken before, and that pass the filters themselves, are made chains of their own.  A chain that gives up a run is
+ * removed.  A run overlaps no primary chain, so it is one itself, and no primary chain stops being one; in particular
+ * nothing inside the span of a primary chain (sequence the chain inserts) is ever taken.
  *
  * v[] holds, chain after chain as u[] counts them, indices into a[] in decreasing query order; it has room for every
  * lchain.  f[] and p[] are the DP's, for the first n_ext entries of a[].
@@ -211,6 +213,15 @@ static void gc_rescue(void *km, const mg_lchain_t *lc, const gc_frag_t *a, int32
 		if (k > 0 && pri.mx[k - 1] > pri.mx[k]) pri.mx[k] = pri.mx[k - 1];
 	}
 	kfree(km, w);
+	if (mg_dbg_flag & MG_DBG_GC1) {
+		for (i = 0; i < n_u; ++i) {
+			int32_t pa = c[i].parent;
+			fprintf(stderr, "[rescue:chain] q_intv=[%d,%d), n_lc=%d, score=%d, ", c[i].qs, c[i].qe, c[i].n, c[i].sc);
+			if (pa < 0) fprintf(stderr, "fails the filters\n");
+			else if (pa == i) fprintf(stderr, "primary\n");
+			else fprintf(stderr, "under q_intv=[%d,%d), score=%d\n", c[pa].qs, c[pa].qe, c[pa].sc);
+		}
+	}
 
 	// the candidates: the chains that mg_gchain_flt_sub() will filter, and the groups of lchains the backtrack dropped
 	KMALLOC(km, cand, n_u + n_ext);
@@ -237,6 +248,18 @@ static void gc_rescue(void *km, const mg_lchain_t *lc, const gc_frag_t *a, int32
 		const struct gc_cand *cd = &cand[(int32_t)srt[k]];
 		const int32_t *x = cd->ci >= 0? &v[cd->off] : &gv[cd->off];
 		int32_t t, t0 = -1; // the run is x[t0], x[t0-1], ..., in query order
+		if (cd->ci >= 0) { // a chain is only split if none of its lchains is under a primary chain or a run
+			int32_t n_clear = 0, bp_clear = 0;
+			for (t = 0; t < cd->n; ++t) {
+				const mg_lchain_t *l = &lc[a[x[t]].i];
+				if (!gc_intv_ovlp(&pri, l->qs, l->qe) && !gc_intv_ovlp(&res, l->qs, l->qe)) ++n_clear, bp_clear += l->qe - l->qs;
+			}
+			if (n_clear < cd->n) {
+				if ((mg_dbg_flag & MG_DBG_GC1) && n_clear > 0)
+					fprintf(stderr, "[rescue] q_intv=[%d,%d), n_lc=%d, score=%d, left alone: %d lchains (%d bp) of it are clear\n", c[cd->ci].qs, c[cd->ci].qe, cd->n, cd->sc, n_clear, bp_clear);
+				continue;
+			}
+		}
 		for (t = cd->n - 1; t >= -1; --t) {
 			const mg_lchain_t *l = t >= 0? &lc[a[x[t]].i] : 0;
 			int32_t clear = (l && !gc_intv_ovlp(&pri, l->qs, l->qe) && !gc_intv_ovlp(&res, l->qs, l->qe)), ext = 0;
@@ -254,7 +277,7 @@ static void gc_rescue(void *km, const mg_lchain_t *lc, const gc_frag_t *a, int32
 					gc_intv_add(km, &res, l0->qs, l1->qe);
 					if (cd->ci >= 0) c[cd->ci].gone = 1;
 					if (mg_dbg_flag & MG_DBG_GC1)
-						fprintf(stderr, "[rescue] q_intv=[%d,%d), n_lc=%d, score=%d, from %s\n", l0->qs, l1->qe, t0 - t, sc, cd->ci >= 0? "a chain to be filtered" : "lchains the backtrack dropped");
+						fprintf(stderr, "[rescue] q_intv=[%d,%d), n_lc=%d, score=%d, from %s\n", l0->qs, l1->qe, t0 - t, sc, cd->ci >= 0? "a chain that overlaps nothing" : "lchains the backtrack dropped");
 				}
 				t0 = -1;
 			}
