@@ -415,6 +415,7 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	km_stat_t kmst;
 	float tmp, chn_pen_gap, chn_pen_skip;
 	double t = 0.0;
+	mg_gc_rescue_t gc_rescue;
 
 	for (i = 0, qlen_sum = 0; i < n_segs; ++i)
 		qlen_sum += qlens[i], gcs[i] = 0;
@@ -522,8 +523,12 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 		strncpy(&seq_cat[l], seqs[i], qlens[i]);
 		l += qlens[i];
 	}
+	gc_rescue.mask_level = opt->mask_level, gc_rescue.pri_ratio = opt->pri_ratio, gc_rescue.min_diff = gi->k * 2;
+	gc_rescue.best_n = (opt->flag & MG_M_PRINT_2ND)? opt->best_n : 0; // a secondary chain that is not printed is as good as filtered
+	gc_rescue.min_gc_cnt = opt->min_gc_cnt, gc_rescue.min_gc_score = opt->min_gc_score; // as mg_gchain_gen(), mg_gchain_set_parent() and mg_gchain_flt_sub() get them below
 	n_gc = mg_gchain1_dp(b->km, gi->g, &n_lc, lc, qlen_sum, opt->bw_long, opt->bw_long, opt->bw_long, opt->max_gc_skip, opt->ref_bonus,
-						 chn_pen_gap, chn_pen_skip, opt->gc_mask_level >= 0.0f? opt->gc_mask_level : opt->mask_level, opt->gc_max_del, opt->gc_del_cap, a, &u);
+						 chn_pen_gap, chn_pen_skip, opt->gc_mask_level >= 0.0f? opt->gc_mask_level : opt->mask_level, opt->gc_max_del, opt->gc_del_cap, a, &u,
+						 opt->gc_rescue? &gc_rescue : 0);
 	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 3, qname);
 	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, n_segs, seq_cat,
 						   mg_par_threads(b, opt, qlen_sum)); // the gap-count threshold is inside

@@ -41,6 +41,7 @@ void mg_mapopt_init(mg_mapopt_t *mo)
 	mo->lc_max_occ = 2;
 	mo->mask_level = 0.5f;
 	mo->gc_max_del = 0, mo->gc_del_cap = -1.0f, mo->gc_mask_level = -1.0f;
+	mo->gc_rescue = 0;
 	mo->sub_diff = 6;
 	mo->best_n = 5;
 	mo->pri_ratio = 0.8f;

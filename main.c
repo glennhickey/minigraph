@@ -65,6 +65,7 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-end-min",  ko_required_argument, 344 },
 	{ "ggs-end-max",  ko_required_argument, 345 },
 	{ "ggs-end-telo", ko_required_argument, 346 },
+	{ "gc-rescue",    ko_no_argument,       347 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -210,6 +211,7 @@ int main(int argc, char *argv[])
 		else if (c == 344) gpt.ggs_tip_min = mm_parse_num(o.arg); // --ggs-end-min
 		else if (c == 345) gpt.ggs_tip_max = mm_parse_num(o.arg); // --ggs-end-max
 		else if (c == 346) gpt.ggs_tip_telo = mm_parse_num(o.arg); // --ggs-end-telo
+		else if (c == 347) opt.gc_rescue = 1;                // --gc-rescue
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -317,6 +319,9 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --gc-mask FLOAT\n");
 		fprintf(fp_help, "                 graph chaining: max overlap between two linked chains, on the query and, within one\n");
 		fprintf(fp_help, "                 segment, on the graph, as a fraction of the shorter chain; negative for -M [%g]\n", opt.gc_mask_level);
+		fprintf(fp_help, "    --gc-rescue  graph chaining: keep a linear chain that overlaps no primary chain on the query, where\n");
+		fprintf(fp_help, "                 it is lost to a link that costs more than it scores, or with a chain that spans a\n");
+		fprintf(fp_help, "                 stronger one (the flanks of a rearrangement)\n");
 		fprintf(fp_help, "    --ggs-self-ovlp\n");
 		fprintf(fp_help, "                 with -c, insert a variant even where its own chain passes the graph twice (a copy\n");
 		fprintf(fp_help, "                 gain); the two passes may add near-identical alleles to one bubble\n");
