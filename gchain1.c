@@ -65,8 +65,234 @@ static inline int32_t cal_sc(const mg_path_dst_t *dj, const mg_lchain_t *li, con
 	return sc;
 }
 
+/*
+ * --gc-rescue: keep the linear chains that graph chaining loses although they conflict with nothing.
+ *
+ * Two things lose a linear chain (lchain) that is a good alignment of query sequence nothing else aligns:
+ *
+ * 1. The backtrack.  An lchain's best link can be one that costs more than the lchain scores (a long deletion, say):
+ *    f[] at the lchain is then lower than at its predecessor, the chain is taken from the predecessor, and the piece
+ *    that is left, f[lchain] - f[predecessor] < 0, is dropped.  For anchors that is the point of a backtrack; here
+ *    the unit is a whole lchain, with a score of its own.
+ * 2. The selection of primary chains (mg_gchain_set_parent()), which goes by a chain's span on the query.  Two lchains
+ *    linked across other, stronger chains (the flanks of a rearrangement) make a chain whose span holds those chains,
+ *    so it is secondary to them, and filtered, though its lchains overlap none of them.
+ *
+ * This runs between the backtrack and mg_gchain_gen().  It repeats the selection on the chains as they are (the ones
+ * that pass mg_gchain_gen()'s filters, by span and score), to find the primary chains and the chains that will be
+ * filtered (secondary, and under pri_ratio of their primary, or any secondary if those are not kept: best_n is then
+ * given as 0).  Then, from each chain to be filtered and each group of
+ * lchains the backtrack dropped, it takes the runs of consecutive lchains whose span on the query overlaps no primary
+ * chain's span and no run taken before, and that pass the filters themselves, and makes each a chain of its own.  A
+ * chain that gives up a run is removed (it was going to be filtered).  A run overlaps no primary chain, so it is one
+ * itself, and no primary chain stops being one; in particular nothing inside the span of a primary chain (sequence
+ * the chain inserts) is ever taken.
+ *
+ * v[] holds, chain after chain as u[] counts them, indices into a[] in decreasing query order; it has room for every
+ * lchain.  f[] and p[] are the DP's, for the first n_ext entries of a[].
+ */
+typedef struct {
+	int32_t st, n, sc, qs, qe;
+	int32_t parent;        // the primary chain this one is secondary to; itself if it is primary; -1 if it fails the filters
+	uint8_t gone;
+} gc_ch_t;
+
+typedef struct {
+	int32_t n, m;
+	int32_t *qs, *mx;      // sorted by qs; mx[i] is the largest qe of the first i+1 intervals
+} gc_intv_t;
+
+static inline int gc_intv_ovlp(const gc_intv_t *x, int32_t s, int32_t e)
+{
+	int32_t lo = 0, hi = x->n;
+	while (lo < hi) { // the number of intervals that start before e
+		int32_t mid = lo + (hi - lo) / 2;
+		if (x->qs[mid] < e) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo > 0 && x->mx[lo - 1] > s;
+}
+
+static void gc_intv_add(void *km, gc_intv_t *x, int32_t s, int32_t e) // [s,e) overlaps none of x
+{
+	int32_t i, lo = 0, hi = x->n;
+	if (x->n == x->m) {
+		x->m = x->m? x->m<<1 : 16;
+		KREALLOC(km, x->qs, x->m);
+		KREALLOC(km, x->mx, x->m);
+	}
+	while (lo < hi) {
+		int32_t mid = lo + (hi - lo) / 2;
+		if (x->qs[mid] < s) lo = mid + 1;
+		else hi = mid;
+	}
+	memmove(&x->qs[lo + 1], &x->qs[lo], (x->n - lo) * sizeof(int32_t));
+	memmove(&x->mx[lo + 1], &x->mx[lo], (x->n - lo) * sizeof(int32_t));
+	x->qs[lo] = s, x->mx[lo] = e, ++x->n; // the intervals are disjoint, so the largest qe so far is each one's own
+	for (i = lo; i < x->n; ++i)
+		if (i > 0 && x->mx[i - 1] > x->mx[i]) x->mx[i] = x->mx[i - 1];
+}
+
+static void gc_rescue(void *km, const mg_lchain_t *lc, const gc_frag_t *a, int32_t n_ext, const int32_t *f, const int64_t *p,
+					  float mask_level, float pri_ratio, int32_t min_diff, int32_t best_n, int32_t min_gc_cnt, int32_t min_gc_score,
+					  int32_t *n_u_, uint64_t **u_, int32_t *n_v_, int32_t *v)
+{
+	int32_t n_u = *n_u_, n_v = *n_v_, i, j, k, st, n_k = 0, n_w = 0, n_cand = 0, n_gv = 0, n_piece = 0, m_piece = 0, n_new_u, n_new_v;
+	int32_t *w, *gv, *new_v;
+	uint64_t *u = *u_, *srt, *cov, *new_u;
+	uint8_t *used;
+	gc_ch_t *c;
+	gc_intv_t pri = {0,0,0,0}, res = {0,0,0,0};
+	struct gc_cand { int32_t sc, off, n, ci; } *cand;      // off is into v[] for a chain (ci >= 0), into gv[] for a dropped group
+	struct gc_piece { int32_t sc, n; const int32_t *x; } *piece = 0;
+
+	if (n_u == 0) return;
+	KCALLOC(km, c, n_u);
+	KCALLOC(km, used, n_ext + 1);
+	KMALLOC(km, srt, n_u + n_ext);
+	for (i = 0, st = 0; i < n_u; ++i) { // the chains
+		int32_t ni = (int32_t)u[i], m = 0;
+		for (j = 0; j < ni; ++j) {
+			m += lc[a[v[st + j]].i].cnt;
+			if (v[st + j] < n_ext) used[v[st + j]] = 1;
+		}
+		c[i].st = st, c[i].n = ni, c[i].sc = (int32_t)(u[i]>>32);
+		c[i].qs = lc[a[v[st + ni - 1]].i].qs, c[i].qe = lc[a[v[st]].i].qe;
+		c[i].parent = -1;
+		if (m >= min_gc_cnt && c[i].sc >= min_gc_score) // as in mg_gchain_gen()
+			srt[n_k++] = (uint64_t)c[i].sc<<32 | i;
+		st += ni;
+	}
+
+	// the primary chains, as mg_gchain_set_parent() will choose them
+	radix_sort_gfa64(srt, srt + n_k);
+	KMALLOC(km, w, n_k + 1);
+	KMALLOC(km, cov, n_k + 1);
+	for (k = n_k - 1; k >= 0; --k) {
+		int32_t ci = (int32_t)srt[k], si = c[ci].qs, ei = c[ci].qe, n_cov = 0, uncov_len = 0;
+		for (j = 0; j < n_w; ++j) {
+			int32_t sj = c[w[j]].qs, ej = c[w[j]].qe;
+			if (ej <= si || sj >= ei) continue;
+			if (sj < si) sj = si;
+			if (ej > ei) ej = ei;
+			cov[n_cov++] = (uint64_t)sj<<32 | ej;
+		}
+		if (n_cov > 0) {
+			int32_t x = si;
+			radix_sort_gfa64(cov, cov + n_cov);
+			for (j = 0; j < n_cov; ++j) {
+				if ((int32_t)(cov[j]>>32) > x) uncov_len += (int32_t)(cov[j]>>32) - x;
+				x = (int32_t)cov[j] > x? (int32_t)cov[j] : x;
+			}
+			if (ei > x) uncov_len += ei - x;
+		}
+		for (j = 0; j < n_w && n_cov > 0; ++j) {
+			int32_t sj = c[w[j]].qs, ej = c[w[j]].qe, min, max, ol;
+			if (ej <= si || sj >= ei) continue;
+			min = ej - sj < ei - si? ej - sj : ei - si;
+			max = ej - sj > ei - si? ej - sj : ei - si;
+			ol = (ej < ei? ej : ei) - (sj > si? sj : si);
+			if ((float)ol / min - (float)uncov_len / max > mask_level) {
+				c[ci].parent = w[j];
+				break;
+			}
+		}
+		if (c[ci].parent < 0) c[ci].parent = ci, w[n_w++] = ci;
+	}
+	kfree(km, cov);
+	for (k = 0; k < n_w; ++k) // the primary chains' spans, sorted (they can overlap one another)
+		srt[k] = (uint64_t)c[w[k]].qs<<32 | (uint32_t)c[w[k]].qe;
+	radix_sort_gfa64(srt, srt + n_w);
+	pri.n = pri.m = n_w;
+	KMALLOC(km, pri.qs, n_w + 1);
+	KMALLOC(km, pri.mx, n_w + 1);
+	for (k = 0; k < n_w; ++k) {
+		pri.qs[k] = (int32_t)(srt[k]>>32), pri.mx[k] = (int32_t)srt[k];
+		if (k > 0 && pri.mx[k - 1] > pri.mx[k]) pri.mx[k] = pri.mx[k - 1];
+	}
+	kfree(km, w);
+
+	// the candidates: the chains that mg_gchain_flt_sub() will filter, and the groups of lchains the backtrack dropped
+	KMALLOC(km, cand, n_u + n_ext);
+	KMALLOC(km, gv, n_ext + 1);
+	for (i = 0; i < n_u; ++i) {
+		int32_t pa = c[i].parent;
+		if (pa < 0 || pa == i || pri_ratio <= 0.0f) continue;
+		if (best_n > 0 && ((float)c[i].sc >= (float)c[pa].sc * pri_ratio || c[i].sc + min_diff >= c[pa].sc)) continue; // kept as a secondary
+		cand[n_cand].sc = c[i].sc, cand[n_cand].off = c[i].st, cand[n_cand].n = c[i].n, cand[n_cand++].ci = i;
+	}
+	for (i = n_ext - 1; i >= 0; --i) { // a dropped lchain and the dropped ones it is linked back to, as a chain is in v[]
+		int32_t sc = 0, off = n_gv;
+		if (used[i]) continue;
+		for (j = i; j >= 0 && !used[j]; j = (int32_t)p[j])
+			used[j] = 1, gv[n_gv++] = j, sc += lc[a[j].i].score;
+		cand[n_cand].sc = sc, cand[n_cand].off = off, cand[n_cand].n = n_gv - off, cand[n_cand++].ci = -1;
+	}
+	kfree(km, used);
+
+	// the runs of each candidate that overlap nothing, best candidate first
+	for (k = 0; k < n_cand; ++k) srt[k] = (uint64_t)cand[k].sc<<32 | k;
+	radix_sort_gfa64(srt, srt + n_cand);
+	for (k = n_cand - 1; k >= 0; --k) {
+		const struct gc_cand *cd = &cand[(int32_t)srt[k]];
+		const int32_t *x = cd->ci >= 0? &v[cd->off] : &gv[cd->off];
+		int32_t t, t0 = -1; // the run is x[t0], x[t0-1], ..., in query order
+		for (t = cd->n - 1; t >= -1; --t) {
+			const mg_lchain_t *l = t >= 0? &lc[a[x[t]].i] : 0;
+			int32_t clear = (l && !gc_intv_ovlp(&pri, l->qs, l->qe) && !gc_intv_ovlp(&res, l->qs, l->qe)), ext = 0;
+			if (t0 >= 0 && clear) { // the run goes on if the link adds to it and the gap it crosses is clear too
+				int32_t qs0 = lc[a[x[t0]].i].qs;
+				ext = (f[x[t]] > f[x[t + 1]] && !gc_intv_ovlp(&pri, qs0, l->qe) && !gc_intv_ovlp(&res, qs0, l->qe));
+			}
+			if (t0 >= 0 && !ext) { // the run ends at x[t+1]
+				const mg_lchain_t *l0 = &lc[a[x[t0]].i], *l1 = &lc[a[x[t + 1]].i];
+				int32_t m = 0, sc = t0 == t + 1? l0->score : f[x[t + 1]] - f[x[t0]] + l0->score;
+				for (j = t + 1; j <= t0; ++j) m += lc[a[x[j]].i].cnt;
+				if (m >= min_gc_cnt && sc >= min_gc_score) {
+					if (n_piece == m_piece) KEXPAND(km, piece, m_piece);
+					piece[n_piece].sc = sc, piece[n_piece].n = t0 - t, piece[n_piece++].x = &x[t + 1];
+					gc_intv_add(km, &res, l0->qs, l1->qe);
+					if (cd->ci >= 0) c[cd->ci].gone = 1;
+					if (mg_dbg_flag & MG_DBG_GC1)
+						fprintf(stderr, "[rescue] q_intv=[%d,%d), n_lc=%d, score=%d, from %s\n", l0->qs, l1->qe, t0 - t, sc, cd->ci >= 0? "a chain to be filtered" : "lchains the backtrack dropped");
+				}
+				t0 = -1;
+			}
+			if (t0 < 0 && clear) t0 = t;
+		}
+	}
+	kfree(km, srt);
+	kfree(km, cand);
+	kfree(km, pri.qs); kfree(km, pri.mx);
+	kfree(km, res.qs); kfree(km, res.mx);
+
+	if (n_piece > 0) { // the chains that stay, then the runs
+		KMALLOC(km, new_u, n_u + n_piece);
+		KMALLOC(km, new_v, n_v + n_ext + 1);
+		for (i = 0, n_new_u = n_new_v = 0; i < n_u; ++i) {
+			if (c[i].gone) continue;
+			new_u[n_new_u++] = u[i];
+			memcpy(&new_v[n_new_v], &v[c[i].st], c[i].n * sizeof(int32_t));
+			n_new_v += c[i].n;
+		}
+		for (i = 0; i < n_piece; ++i) {
+			new_u[n_new_u++] = (uint64_t)piece[i].sc<<32 | piece[i].n;
+			memcpy(&new_v[n_new_v], piece[i].x, piece[i].n * sizeof(int32_t));
+			n_new_v += piece[i].n;
+		}
+		memcpy(v, new_v, n_new_v * sizeof(int32_t));
+		kfree(km, new_v);
+		kfree(km, u);
+		*u_ = new_u, *n_u_ = n_new_u, *n_v_ = n_new_v;
+	}
+	kfree(km, piece);
+	kfree(km, gv);
+	kfree(km, c);
+}
+
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
-					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_)
+					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
+					  const mg_gc_rescue_t *rescue)
 {
 	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_;
 	int32_t *f, *v, *t;
@@ -223,12 +449,14 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 	}
 
 	u = mg_chain_backtrack(km, n_ext, f, p, v, t, 0, 0, INT32_MAX, n_lc - n_ext, &n_u, &n_v);
-	kfree(km, f); kfree(km, p); kfree(km, t);
 
 	for (i = 0; i < n_lc - n_ext; ++i) {
 		u[n_u++] = (uint64_t)lc[a[n_ext + i].i].score << 32 | 1;
 		v[n_v++] = n_ext + i;
 	}
+	if (rescue) // --gc-rescue; v[] was allocated for every lchain
+		gc_rescue(km, lc, a, n_ext, f, p, rescue->mask_level, rescue->pri_ratio, rescue->min_diff, rescue->best_n, rescue->min_gc_cnt, rescue->min_gc_score, &n_u, &u, &n_v, v);
+	kfree(km, f); kfree(km, p); kfree(km, t);
 
 	KMALLOC(km, swap, n_v);
 	for (i = 0, k = 0; i < n_u; ++i) {
