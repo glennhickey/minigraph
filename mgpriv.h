@@ -56,6 +56,17 @@ typedef struct {
 	int32_t pre;
 } mg_pathv_t;
 
+typedef struct { // mg_shortest_k() takes destination vertex v out of the heap, as its pop-th vertex: see mg_shortest_k_rec()
+	uint32_t v, hash;
+	int32_t dist, pop, is_0;
+} mg_sk_event_t;
+
+typedef struct {
+	void *km; // arena of a[]
+	int32_t n, m, fail;
+	mg_sk_event_t *a;
+} mg_sk_rec_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -106,9 +117,11 @@ typedef struct { // --gc-rescue: what the selection of chains after mg_gchain1_d
 	float mask_level, pri_ratio;
 	int32_t min_diff, best_n, min_gc_cnt, min_gc_score;
 } mg_gc_rescue_t;
+void mg_shortest_k_rec(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, mg_sk_rec_t *rec);
+void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t max_k, int32_t n_ev, const mg_sk_event_t *ev);
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
-					  const mg_gc_rescue_t *rescue);
+					  const mg_gc_rescue_t *rescue, int n_threads);
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
 							int32_t gdp_max_ed, int32_t gdp_drop, int32_t n_seg, const char *qseq, int n_threads);

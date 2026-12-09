@@ -38,7 +38,53 @@ static inline sp_node_t *gen_sp_node(void *km, const gfa_t *g, uint32_t v, int32
 	return p;
 }
 
-mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, int32_t *n_pathv)
+static void sk_dst_init(int32_t n_dst, mg_path_dst_t *dst)
+{
+	int32_t i;
+	for (i = 0; i < n_dst; ++i) {
+		mg_path_dst_t *t = &dst[i];
+		if (t->inner)
+			t->dist = 0, t->n_path = 1, t->path_end = -1;
+		else
+			t->dist = -1, t->n_path = 0, t->path_end = -1;
+	}
+}
+
+// The search reaches t's vertex for the pop-th time it takes a vertex out of the heap, at distance dist along a path
+// of hash hash (is_0: on rank-0 segments only). Updates t and returns whether t is done.
+static inline int32_t sk_dst_visit(mg_path_dst_t *t, int32_t dist, uint32_t hash, int32_t is_0, int32_t pop, int32_t max_k)
+{
+	int32_t done = 0;
+	if (t->inner) {
+		done = 1;
+	} else {
+		int32_t copy = 0;
+		if (t->n_path == 0) { // keep the shortest path
+			copy = 1;
+		} else if (t->target_dist >= 0) { // we have a target distance; choose the closest
+			if (dist == t->target_dist && t->check_hash && hash == t->target_hash) { // we found the target path
+				copy = 1, done = 1;
+			} else {
+				int32_t d0 = t->dist, d1 = dist;
+				d0 = d0 > t->target_dist? d0 - t->target_dist : t->target_dist - d0;
+				d1 = d1 > t->target_dist? d1 - t->target_dist : t->target_dist - d1;
+				if (d1 < d0) copy = 1;
+			}
+		}
+		if (copy) {
+			t->path_end = pop, t->dist = dist, t->hash = hash, t->is_0 = is_0;
+			if (t->target_dist >= 0) {
+				if (dist == t->target_dist && t->check_hash && hash == t->target_hash) done = 1;
+				else if (dist > t->target_dist + MG_SHORT_K_EXT) done = 1;
+			}
+		}
+		++t->n_path;
+		if (t->n_path >= max_k) done = 1;
+	}
+	return done;
+}
+
+static mg_pathv_t *shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, int32_t *n_pathv, mg_sk_rec_t *rec)
 {
 	sp_node_t *p, *root = 0, **out;
 	sp_topk_t *q;
@@ -57,13 +103,7 @@ mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst
 
 	if (n_pathv) *n_pathv = 0;
 	if (n_dst <= 0) return 0;
-	for (i = 0; i < n_dst; ++i) { // initialize
-		mg_path_dst_t *t = &dst[i];
-		if (t->inner)
-			t->dist = 0, t->n_path = 1, t->path_end = -1;
-		else
-			t->dist = -1, t->n_path = 0, t->path_end = -1;
-	}
+	sk_dst_init(n_dst, dst);
 	if (max_k > MG_MAX_SHORT_K) max_k = MG_MAX_SHORT_K;
 	km = (mg_dbg_flag&MG_DBG_NO_KALLOC) && (mg_dbg_flag&MG_DBG_SHORTK)? 0 : km_init2(km0, 0x4000);
 
@@ -112,36 +152,15 @@ mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst
 		k = sp2_get(h2, r->v);
 		if (k != kh_end(h2)) { // we have reached one dst vertex
 			int32_t j, dist = r->di>>32, off = kh_val(h2, k) >> 32, cnt = (int32_t)kh_val(h2, k);
+			if (rec) { // see mg_shortest_k_rec()
+				mg_sk_event_t *e;
+				if (rec->n == rec->m) KEXPAND(rec->km, rec->a, rec->m);
+				e = &rec->a[rec->n++];
+				e->v = r->v, e->hash = r->hash, e->dist = dist, e->pop = n_out - 1, e->is_0 = r->is_0;
+			}
 			for (j = 0; j < cnt; ++j) {
 				mg_path_dst_t *t = &dst[(int32_t)dst_group[off + j]];
-				int32_t done = 0;
-				if (t->inner) {
-					done = 1;
-				} else {
-					int32_t copy = 0;
-					//if (mg_dbg_flag & MG_DBG_GC1) fprintf(stderr, "  src=%c%s[%d],qlen=%d\tdst=%c%s[%d]\ttarget_distx=%d,target_hash=%x\tdistx=%d,hash=%x\n", "><"[src&1], g->seg[src>>1].name, src, ql, "><"[t->v&1], g->seg[t->v>>1].name, t->v, t->target_dist - g->seg[src>>1].len, t->target_hash, dist - g->seg[src>>1].len, r->hash);
-					if (t->n_path == 0) { // keep the shortest path
-						copy = 1;
-					} else if (t->target_dist >= 0) { // we have a target distance; choose the closest
-						if (dist == t->target_dist && t->check_hash && r->hash == t->target_hash) { // we found the target path
-							copy = 1, done = 1;
-						} else {
-							int32_t d0 = t->dist, d1 = dist;
-							d0 = d0 > t->target_dist? d0 - t->target_dist : t->target_dist - d0;
-							d1 = d1 > t->target_dist? d1 - t->target_dist : t->target_dist - d1;
-							if (d1 < d0) copy = 1;
-						}
-					}
-					if (copy) {
-						t->path_end = n_out - 1, t->dist = dist, t->hash = r->hash, t->is_0 = r->is_0;
-						if (t->target_dist >= 0) {
-							if (dist == t->target_dist && t->check_hash && r->hash == t->target_hash) done = 1;
-							else if (dist > t->target_dist + MG_SHORT_K_EXT) done = 1;
-						}
-					}
-					++t->n_path;
-					if (t->n_path >= max_k) done = 1;
-				}
+				int32_t done = sk_dst_visit(t, dist, r->hash, r->is_0, n_out - 1, max_k);
 				if (dst_done[off + j] == 0 && done)
 					dst_done[off + j] = 1, ++n_done;
 			}
@@ -182,6 +201,7 @@ mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst
 				} else {
 					fprintf(stderr, "Warning: logical bug in gfa_shortest_k(): q->k=%d,q->p[0]->{d,i}={%d,%d},d=%d,src=%u,max_dist=%d,n_dst=%d\n", q->k, (int32_t)(q->p[0]->di>>32), (int32_t)q->p[0]->di, d, src, max_dist, n_dst);
 					km_destroy(km);
+					if (rec) rec->fail = 1;
 					return 0;
 				}
 			} // else: the path is longer than all the existing paths ended at ai->w
@@ -239,6 +259,53 @@ mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst
 
 	km_destroy(km);
 	return ret;
+}
+
+mg_pathv_t *mg_shortest_k(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, int32_t *n_pathv)
+{
+	return shortest_k(km0, g, src, n_dst, dst, max_dist, max_k, n_pathv, 0);
+}
+
+/* mg_shortest_k() without a backtrack array, also recording in rec->a[] each time it takes a destination vertex out of
+ * the heap. The order in which the search takes vertices out of the heap does not depend on the destinations; they
+ * only decide when it stops, and each destination's result depends only on its own visits. So for dst[0..n) taken
+ * here, mg_shortest_k_replay() can give any m <= n of them the results mg_shortest_k() would give dst[0..m) alone:
+ * the search for dst[0..m) stops no later than this one. rec->fail is set if the search ended abnormally (a warning
+ * was printed); replay is then not exact. rec->km is the arena of rec->a, which is appended to. */
+void mg_shortest_k_rec(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, mg_sk_rec_t *rec)
+{
+	rec->n = rec->fail = 0;
+	shortest_k(km0, g, src, n_dst, dst, max_dist, max_k, 0, rec);
+}
+
+// Give dst[0..n_dst) the dist, n_path, hash, is_0 and path_end of mg_shortest_k(.., n_dst, dst, .., max_k, 0) from the
+// events a search for a superset of them recorded (see mg_shortest_k_rec()).
+void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t max_k, int32_t n_ev, const mg_sk_event_t *ev)
+{
+	int32_t i, j, n_done = 0;
+	uint64_t *grp;
+	int8_t *done;
+	if (n_dst <= 0) return;
+	sk_dst_init(n_dst, dst);
+	if (max_k > MG_MAX_SHORT_K) max_k = MG_MAX_SHORT_K;
+	KMALLOC(km, grp, n_dst);
+	KCALLOC(km, done, n_dst);
+	for (i = 0; i < n_dst; ++i)
+		grp[i] = (uint64_t)dst[i].v<<32 | i;
+	radix_sort_gfa64(grp, grp + n_dst);
+	for (i = 0; i < n_ev && n_done < n_dst; ++i) {
+		int32_t lo = 0, hi = n_dst;
+		while (lo < hi) { // the first of the destinations on ev[i].v, if any
+			int32_t mid = lo + (hi - lo) / 2;
+			if (grp[mid]>>32 < ev[i].v) lo = mid + 1;
+			else hi = mid;
+		}
+		for (j = lo; j < n_dst && grp[j]>>32 == ev[i].v; ++j)
+			if (sk_dst_visit(&dst[(int32_t)grp[j]], ev[i].dist, ev[i].hash, ev[i].is_0, ev[i].pop, max_k) && !done[j])
+				done[j] = 1, ++n_done;
+	}
+	kfree(km, grp);
+	kfree(km, done);
 }
 
 void mg_sub_print_path(FILE *fp, const gfa_t *g, int32_t n, mg_pathv_t *path)
