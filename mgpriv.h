@@ -78,6 +78,9 @@ void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, i
 const uint64_t *mg_idx_hget(const void *h_, const uint64_t *q, int suflen, uint64_t minier, int *n);
 void mg_idx_hfree(void *h_);
 
+// With a frozen index (gi->fz set; see mg_index_frz()), mg_idx_get() returns only gi's own hits: a
+// minimizer's hits are those of mg_idx_get(gi) and mg_idx_get(gi->fz) together, which
+// mg_idx_merge() puts back in one sorted list.  gi->occ already counts both.
 const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n);
 void mg_idx_merge(const uint64_t *fr, int32_t n_fr, const uint64_t *r, int32_t n_r, uint64_t *out);
 void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[]);
