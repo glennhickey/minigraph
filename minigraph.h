@@ -40,6 +40,7 @@
 #define MG_G_CALL         0x8
 #define MG_G_SELF_OVLP    0x10
 #define MG_G_ENDS         0x20 // with -c, add a query's overhang past a reference chromosome end as a one-sided tip (an end event)
+#define MG_G_PIECES       0x40 // with -c, map a long contig as pieces cut at clean anchors, in parallel
 #define MG_G_NO_FROZEN    0x80 // re-index the whole graph for every input file, rather than only what graph generation can change
 
 typedef struct { uint64_t x, y; } mg128_t;
@@ -101,6 +102,12 @@ typedef struct {
 	int ggs_tip_min;     // end events: min overhang length beyond the query's telomere repeat
 	int ggs_tip_max;     // end events: max overhang length
 	int ggs_tip_telo;    // end events: the query end must be telomeric over this many outer bp; 0 to not check
+	int ggs_piece_len;   // query pieces: target piece length; contigs under 1.5x this are not cut
+	int ggs_cut_win;     // query pieces: every graph-unique anchor within this many bp of a cut is colinear with it
+	int ggs_cut_gap;     // query pieces: max gap between those anchors
+	int ggs_cut_wide;    // query pieces: SVs are looked for this far from a cut; each must be 2x its size + ggs_cut_win away
+	int ggs_cut_wide_gap;//   ... and so must a stretch of this many bp or more without colinear anchors
+	int ggs_cut_seg;     // query pieces: the cut anchor is at least this many bp from the ends of its segment
 	// scoring for SW check
 	float ggs_max_iden, ggs_min_inv_iden;
 } mg_ggopt_t;

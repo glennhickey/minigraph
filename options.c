@@ -72,6 +72,12 @@ void mg_ggopt_init(mg_ggopt_t *go)
 	go->ggs_tip_min = 10000;
 	go->ggs_tip_max = 1000000;
 	go->ggs_tip_telo = 1000;
+	go->ggs_piece_len = 4000000;
+	go->ggs_cut_win = 20000;
+	go->ggs_cut_gap = 5000;
+	go->ggs_cut_wide = 500000;
+	go->ggs_cut_wide_gap = 20000;
+	go->ggs_cut_seg = 1000;
 	go->ggs_max_iden = 0.80f;
 	go->ggs_min_inv_iden = 0.95f;
 }
@@ -136,6 +142,12 @@ int mg_opt_check(const mg_idxopt_t *io, const mg_mapopt_t *mo, const mg_ggopt_t 
 	if (mo->gc_max_del < 0 || mo->gc_mask_level > 1.0f) {
 		if (mg_verbose >= 1)
 			fprintf(stderr, "[ERROR]\033[1;31m --gc-max-del must be non-negative and below 2G, and --gc-mask at most 1\033[0m\n");
+		return -1;
+	}
+	if (go->ggs_cut_win <= 0 || go->ggs_cut_gap <= 0 || go->ggs_cut_wide_gap <= 0 || go->ggs_cut_seg < 0
+		|| go->ggs_cut_win > 10000000 || go->ggs_piece_len / 4 < go->ggs_cut_win) {
+		if (mg_verbose >= 1)
+			fprintf(stderr, "[ERROR]\033[1;31m --ggs-cut-win and --ggs-cut-gap must be positive, and --ggs-piece-len at least 4x --ggs-cut-win\033[0m\n");
 		return -1;
 	}
 	return 0;

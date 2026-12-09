@@ -67,6 +67,10 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-end-telo", ko_required_argument, 346 },
 	{ "gc-rescue",    ko_no_argument,       347 },
 	{ "no-frozen-idx", ko_no_argument,      341 },
+	{ "ggs-pieces",   ko_no_argument,       357 },
+	{ "ggs-piece-len", ko_required_argument, 348 },
+	{ "ggs-cut-win",  ko_required_argument, 349 },
+	{ "ggs-cut-gap",  ko_required_argument, 350 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -214,6 +218,10 @@ int main(int argc, char *argv[])
 		else if (c == 346) gpt.ggs_tip_telo = mm_parse_num(o.arg); // --ggs-end-telo
 		else if (c == 347) opt.gc_rescue = 1;                // --gc-rescue
 		else if (c == 341) gpt.flag |= MG_G_NO_FROZEN;       // --no-frozen-idx
+		else if (c == 357) gpt.flag |= MG_G_PIECES;          // --ggs-pieces
+		else if (c == 348) gpt.ggs_piece_len = mm_parse_num(o.arg); // --ggs-piece-len
+		else if (c == 349) gpt.ggs_cut_win = mm_parse_num(o.arg); // --ggs-cut-win
+		else if (c == 350) gpt.ggs_cut_gap = mm_parse_num(o.arg); // --ggs-cut-gap
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -272,6 +280,8 @@ int main(int argc, char *argv[])
 		return 1;
 	if (gpt.algo == MG_G_GGSIMPLE && !(opt.flag&MG_M_CIGAR))
 		fprintf(stderr, "[WARNING]\033[1;31m it is recommended to add -c for graph generation\033[0m\n");
+	if ((gpt.flag & MG_G_PIECES) && !(opt.flag&MG_M_CIGAR))
+		fprintf(stderr, "[WARNING]\033[1;31m --ggs-pieces only acts with -c\033[0m\n");
 
 	if (argc == o.ind || fp_help == stdout) {
 		fprintf(fp_help, "Usage: minigraph [options] <target.gfa> <query.fa> [...]\n");
@@ -343,6 +353,15 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --no-frozen-idx\n");
 		fprintf(fp_help, "                 re-index the whole graph for every input file; by default, the connected components\n");
 		fprintf(fp_help, "                 (chromosomes) no input file has changed are indexed once.  Same output either way\n");
+		fprintf(fp_help, "    --ggs-pieces with -c, map each contig of at least 1.5x --ggs-piece-len as pieces, in parallel, cut\n");
+		fprintf(fp_help, "                 only where the contig is colinear with the reference (see --ggs-cut-win)\n");
+		fprintf(fp_help, "    --ggs-piece-len NUM\n");
+		fprintf(fp_help, "                 query pieces: target piece length [%d]\n", gpt.ggs_piece_len);
+		fprintf(fp_help, "    --ggs-cut-win NUM\n");
+		fprintf(fp_help, "                 query pieces: every graph-unique minimizer within NUM bp of a cut is on one reference\n");
+		fprintf(fp_help, "                 sequence and strand, in line with the cut to under -L bp [%d]\n", gpt.ggs_cut_win);
+		fprintf(fp_help, "    --ggs-cut-gap NUM\n");
+		fprintf(fp_help, "                 query pieces: and no more than NUM bp apart [%d]\n", gpt.ggs_cut_gap);
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");
