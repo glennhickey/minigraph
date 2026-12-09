@@ -1136,6 +1136,12 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 		int32_t cnt, pos;
 		uint32_t strand;
 		cr = mg_idx_get(gi, mv.a[i].x>>8, &cnt);
+		if (gi->fz) { // a frozen index (see mg_index_frz()) holds the rest of the k-mer's hits
+			int n_fr;
+			const uint64_t *fr = mg_idx_get(gi->fz, mv.a[i].x>>8, &n_fr);
+			if (cnt == 0) cr = fr;
+			cnt += n_fr;
+		}
 		if (cnt != 1) continue;
 		seg = &g->seg[cr[0]>>32];
 		pos = (uint32_t)cr[0]>>1; // the k-mer's last base on the segment
