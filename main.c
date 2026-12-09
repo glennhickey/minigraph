@@ -66,6 +66,7 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-end-max",  ko_required_argument, 345 },
 	{ "ggs-end-telo", ko_required_argument, 346 },
 	{ "gc-rescue",    ko_no_argument,       347 },
+	{ "no-frozen-idx", ko_no_argument,      341 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -212,6 +213,7 @@ int main(int argc, char *argv[])
 		else if (c == 345) gpt.ggs_tip_max = mm_parse_num(o.arg); // --ggs-end-max
 		else if (c == 346) gpt.ggs_tip_telo = mm_parse_num(o.arg); // --ggs-end-telo
 		else if (c == 347) opt.gc_rescue = 1;                // --gc-rescue
+		else if (c == 341) gpt.flag |= MG_G_NO_FROZEN;       // --no-frozen-idx
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -338,6 +340,9 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --ggs-end-telo NUM\n");
 		fprintf(fp_help, "                 end events: the query's outer NUM bp must be at least half TTAGGG repeats (CCCTAA\n");
 		fprintf(fp_help, "                 at its start); 0 to not check [%d]\n", gpt.ggs_tip_telo);
+		fprintf(fp_help, "    --no-frozen-idx\n");
+		fprintf(fp_help, "                 re-index the whole graph for every input file; by default, the connected components\n");
+		fprintf(fp_help, "                 (chromosomes) no input file has changed are indexed once.  Same output either way\n");
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");

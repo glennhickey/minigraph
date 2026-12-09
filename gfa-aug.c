@@ -186,6 +186,10 @@ void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, 
 		t->seq[t->len] = 0;
 		++k;
 		oldcnt[j] = (uint64_t)k0 << 32 | (k - k0);
+		{ // a segment left whole keeps its frz tag; the pieces of a split one are new
+			int32_t x;
+			for (x = k0; x < k; ++x) seg[x].frz = k - k0 == 1? s->frz : -1;
+		}
 		// add new arcs between newly created segments
 		for (i = 0; i < k - k0 - 1; ++i)
 			create_first_arc(g, seg, (uint32_t)(k0+i)<<1, (uint32_t)(k0+i+1)<<1, s->rank);
@@ -221,6 +225,7 @@ void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, 
 			t->snid = gfa_sseq_add(g, name[p->ctg]);
 			t->soff = p->coff[0];
 			t->rank = g->max_rank + 1; // TODO: to deal with SN/SO/SR tags somewhere
+			t->frz = -1;
 			gfa_sseq_update(g, t);
 			if (p->v[0] != GFA_INS_NONE) create_first_arc(g, seg, ins_side[i]>>32, (uint32_t)k<<1, t->rank);
 			if (p->v[1] != GFA_INS_NONE) create_first_arc(g, seg, (uint32_t)k<<1, (uint32_t)ins_side[i], t->rank);

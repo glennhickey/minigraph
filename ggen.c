@@ -119,6 +119,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	mg_mapopt_t opt = *opt0;
 	ggen_load_t ld;
 	pthread_t tid;
+	mg_frz_t *fz = 0;
 	if (g == 0) return -1;
 	if (n_fn <= 0) return 0;
 	opt.flag |= MG_M_NO_DS; // the ds tag is only used for GAF output
@@ -127,7 +128,17 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	for (i = 0; i < n_fn; ++i) {
 		mg_idx_t *gi;
 		maprst_t *r;
-		if ((gi = mg_index(g, ipt, n_threads, &opt)) == 0) return -1;
+		if (!(go->flag & MG_G_NO_FROZEN)) { // index what this file cannot change only once: see mg_frz_init()
+			if (fz && !mg_frz_update(fz, g)) { // the last file split a frozen segment
+				mg_frz_destroy(fz);
+				fz = 0;
+			}
+			if (fz == 0) fz = mg_frz_init(g, ipt, n_threads);
+		}
+		if ((gi = mg_index_frz(g, ipt, n_threads, &opt, fz)) == 0) {
+			mg_frz_destroy(fz);
+			return -1;
+		}
 		pthread_join(tid, 0);
 		if ((r = ld.r) == 0) return -1;
 		if (i + 1 < n_fn) {
@@ -142,6 +153,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 		mg_free_maprst(r);
 		mg_idx_destroy(gi);
 	}
+	mg_frz_destroy(fz);
 	return 0;
 }
 

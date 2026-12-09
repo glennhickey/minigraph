@@ -79,7 +79,15 @@ const uint64_t *mg_idx_hget(const void *h_, const uint64_t *q, int suflen, uint6
 void mg_idx_hfree(void *h_);
 
 const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n);
+void mg_idx_merge(const mg_idx_t *gi, const uint64_t *fr, int32_t n_fr, const uint64_t *r, int32_t n_r, uint64_t *out);
 void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[]);
+
+// the part of the index graph generation does not rebuild for every input file
+typedef struct mg_frz_s mg_frz_t;
+mg_frz_t *mg_frz_init(gfa_t *g, const mg_idxopt_t *io, int n_threads);
+int mg_frz_update(mg_frz_t *fz, const gfa_t *g);
+void mg_frz_destroy(mg_frz_t *fz);
+mg_idx_t *mg_index_frz(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo, const mg_frz_t *fz);
 
 uint64_t *mg_chain_backtrack(void *km, int64_t n, const int32_t *f, const int64_t *p, int32_t *v, int32_t *t, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
 							 int32_t extra_u, int32_t *n_u_, int32_t *n_v_);

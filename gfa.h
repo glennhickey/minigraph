@@ -66,6 +66,7 @@ typedef struct {
 	int32_t snid; // stable name ID
 	int32_t soff; // stable start position
 	int32_t rank; // stable rank
+	int32_t frz;  // graph generation: frozen id frz-1 if >0 (mg_frz_init()); 0 if unchanged; -1 if made or split by gfa_augment()
 	char *name, *seq;
 	gfa_utg_t *utg;
 	gfa_aux_t aux;
