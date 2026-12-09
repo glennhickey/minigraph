@@ -40,7 +40,7 @@
 #define MG_G_CALL         0x8
 #define MG_G_SELF_OVLP    0x10
 #define MG_G_ENDS         0x20 // with -c, add a query's overhang past a reference chromosome end as a one-sided tip (an end event)
-#define MG_G_NO_FROZEN    0x40 // re-index the whole graph for every input file, rather than only what graph generation can change
+#define MG_G_NO_FROZEN    0x80 // re-index the whole graph for every input file, rather than only what graph generation can change
 
 typedef struct { uint64_t x, y; } mg128_t;
 typedef struct { size_t n, m; mg128_t *a; } mg128_v;
@@ -111,10 +111,9 @@ typedef struct mg_idx_s {
 	int32_t b, w, k, flag, n_seg;
 	mg64_v occ; // occ.a[c] is the number of distinct minimizers occurring c times
 	struct mg_idx_bucket_s *B; // index (hidden)
-	// graph generation: the segments graph generation has not touched are indexed once, in *fz, by frozen
-	// id; ftab[] gives each frozen id's segment now.  B indexes the rest, and occ counts both together
+	// graph generation: the segments graph generation has not touched are indexed once, in *fz (see
+	// mg_frz_init()); B indexes the rest, and occ counts both together
 	const struct mg_idx_s *fz;
-	const int32_t *ftab;
 } mg_idx_t;
 
 typedef struct {

@@ -144,15 +144,19 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 				t += n_fr;
 			}
 		}
-		if (t < max_occ && n_fr > 0) { // hits in the frozen part: merge them with the rest, as one index would list them
-			if (n_mb + t > m_mb) {
-				m_mb = m_mb? m_mb : 1024;
-				while (m_mb < n_mb + t) m_mb <<= 1;
-				KREALLOC(km, *mb, m_mb);
+		if (t < max_occ && n_fr > 0) { // hits in the frozen part
+			if (t == n_fr) {
+				cr = fr; // and only there
+			} else { // and in the other part: merge them, as one index would list them
+				if (n_mb + t > m_mb) {
+					m_mb = m_mb? m_mb : 1024;
+					while (m_mb < n_mb + t) m_mb <<= 1;
+					KREALLOC(km, *mb, m_mb);
+				}
+				mg_idx_merge(fr, n_fr, cr, t - n_fr, &(*mb)[n_mb]);
+				mb_off[n_m] = n_mb, n_mb += t;
+				cr = 0; // set below, once *mb has stopped moving
 			}
-			mg_idx_merge(gi, fr, n_fr, cr, t - n_fr, &(*mb)[n_mb]);
-			mb_off[n_m] = n_mb, n_mb += t;
-			cr = 0; // set below, once *mb has stopped moving
 		}
 		if (t >= max_occ) {
 			int en = (q_pos >> 1) + 1, st = en - q_span;

@@ -129,7 +129,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 		mg_idx_t *gi;
 		maprst_t *r;
 		if (!(go->flag & MG_G_NO_FROZEN)) { // index what this file cannot change only once: see mg_frz_init()
-			if (fz && !mg_frz_update(fz, g)) { // the last file split a frozen segment
+			if (fz && !mg_frz_update(fz, g, n_threads)) { // the last file split a frozen segment
 				mg_frz_destroy(fz);
 				fz = 0;
 			}
