@@ -75,6 +75,7 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-cut-desert", ko_required_argument, 352 },
 	{ "ggs-cut-sv",   ko_required_argument, 353 },
 	{ "ggs-cut-seg",  ko_required_argument, 354 },
+	{ "ggs-skip",     ko_required_argument, 355 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -230,6 +231,13 @@ int main(int argc, char *argv[])
 		else if (c == 352) gpt.ggs_cut_desert = mm_parse_num(o.arg); // --ggs-cut-desert
 		else if (c == 353) gpt.ggs_cut_sv_mult = atof(o.arg); // --ggs-cut-sv
 		else if (c == 354) gpt.ggs_cut_seg = mm_parse_num(o.arg); // --ggs-cut-seg
+		else if (c == 355) { // --ggs-skip
+			mg_skip_destroy((mg_skip_t*)ipt.skip);
+			if ((ipt.skip = mg_skip_read(o.arg)) == 0) {
+				fprintf(stderr, "[ERROR] failed to read the BED file '%s'\n", o.arg);
+				return 1;
+			}
+		}
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -290,6 +298,10 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "[WARNING]\033[1;31m it is recommended to add -c for graph generation\033[0m\n");
 	if ((gpt.flag & MG_G_PIECES) && !(opt.flag&MG_M_CIGAR))
 		fprintf(stderr, "[WARNING]\033[1;31m --ggs-pieces only acts with -c\033[0m\n");
+	if (ipt.skip && gpt.algo == MG_G_NONE) {
+		fprintf(stderr, "[ERROR] --ggs-skip only applies to graph generation\n");
+		return 1;
+	}
 
 	if (argc == o.ind || fp_help == stdout) {
 		fprintf(fp_help, "Usage: minigraph [options] <target.gfa> <query.fa> [...]\n");
@@ -380,6 +392,9 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "                 centromere, satellite or segdup cluster), with S its length [%d]\n", gpt.ggs_cut_desert);
 		fprintf(fp_help, "    --ggs-cut-seg NUM\n");
 		fprintf(fp_help, "                 query pieces: a cut is at least NUM bp from the ends of its graph segment [%d]\n", gpt.ggs_cut_seg);
+		fprintf(fp_help, "    --ggs-skip FILE\n");
+		fprintf(fp_help, "                 leave the reference intervals in BED FILE, such as centromeric satellite arrays, out of the\n");
+		fprintf(fp_help, "                 index: queries add no events inside them, nor are chained or aligned through them [none]\n");
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");
@@ -413,6 +428,7 @@ int main(int argc, char *argv[])
 	if ((gpt.algo != MG_G_NONE || (opt.flag & MG_M_CAL_COV)) && !(gpt.flag & MG_G_CALL))
 		gfa_print(g, stdout, 0);
 	gfa_destroy(g);
+	mg_skip_destroy((mg_skip_t*)ipt.skip);
 
 	if (fflush(stdout) == EOF) {
 		fprintf(stderr, "[ERROR] failed to write the results\n");
