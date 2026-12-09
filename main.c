@@ -71,6 +71,10 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-piece-len", ko_required_argument, 348 },
 	{ "ggs-cut-win",  ko_required_argument, 349 },
 	{ "ggs-cut-gap",  ko_required_argument, 350 },
+	{ "ggs-cut-reach", ko_required_argument, 351 },
+	{ "ggs-cut-desert", ko_required_argument, 352 },
+	{ "ggs-cut-sv",   ko_required_argument, 353 },
+	{ "ggs-cut-seg",  ko_required_argument, 354 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -222,6 +226,10 @@ int main(int argc, char *argv[])
 		else if (c == 348) gpt.ggs_piece_len = mm_parse_num(o.arg); // --ggs-piece-len
 		else if (c == 349) gpt.ggs_cut_win = mm_parse_num(o.arg); // --ggs-cut-win
 		else if (c == 350) gpt.ggs_cut_gap = mm_parse_num(o.arg); // --ggs-cut-gap
+		else if (c == 351) gpt.ggs_cut_reach = mm_parse_num(o.arg); // --ggs-cut-reach
+		else if (c == 352) gpt.ggs_cut_desert = mm_parse_num(o.arg); // --ggs-cut-desert
+		else if (c == 353) gpt.ggs_cut_sv_mult = atof(o.arg); // --ggs-cut-sv
+		else if (c == 354) gpt.ggs_cut_seg = mm_parse_num(o.arg); // --ggs-cut-seg
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -362,6 +370,16 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "                 sequence and strand, in line with the cut to under -L bp [%d]\n", gpt.ggs_cut_win);
 		fprintf(fp_help, "    --ggs-cut-gap NUM\n");
 		fprintf(fp_help, "                 query pieces: and no more than NUM bp apart [%d]\n", gpt.ggs_cut_gap);
+		fprintf(fp_help, "    --ggs-cut-reach NUM\n");
+		fprintf(fp_help, "                 query pieces: look for SVs of the query up to NUM bp from a cut [%d]\n", gpt.ggs_cut_reach);
+		fprintf(fp_help, "    --ggs-cut-sv FLOAT\n");
+		fprintf(fp_help, "                 query pieces: an SV of size S (a jump of the diagonal between colinear blocks) must be\n");
+		fprintf(fp_help, "                 at least FLOAT*S + --ggs-cut-win bp from a cut [%g]\n", gpt.ggs_cut_sv_mult);
+		fprintf(fp_help, "    --ggs-cut-desert NUM\n");
+		fprintf(fp_help, "                 query pieces: and so must a stretch of over NUM bp without colinear blocks (a\n");
+		fprintf(fp_help, "                 centromere, satellite or segdup cluster), with S its length [%d]\n", gpt.ggs_cut_desert);
+		fprintf(fp_help, "    --ggs-cut-seg NUM\n");
+		fprintf(fp_help, "                 query pieces: a cut is at least NUM bp from the ends of its graph segment [%d]\n", gpt.ggs_cut_seg);
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");

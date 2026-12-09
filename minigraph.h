@@ -105,8 +105,9 @@ typedef struct {
 	int ggs_piece_len;   // query pieces: target piece length; contigs under 1.5x this are not cut
 	int ggs_cut_win;     // query pieces: every graph-unique anchor within this many bp of a cut is colinear with it
 	int ggs_cut_gap;     // query pieces: max gap between those anchors
-	int ggs_cut_wide;    // query pieces: SVs are looked for this far from a cut; each must be 2x its size + ggs_cut_win away
-	int ggs_cut_wide_gap;//   ... and so must a stretch of this many bp or more without colinear anchors
+	int ggs_cut_reach;    // query pieces: SVs are looked for this far from a cut; each must be ggs_cut_sv_mult x its size + ggs_cut_win away
+	float ggs_cut_sv_mult;
+	int ggs_cut_desert;//   ... and so must a stretch of this many bp or more without colinear anchors
 	int ggs_cut_seg;     // query pieces: the cut anchor is at least this many bp from the ends of its segment
 	// scoring for SW check
 	float ggs_max_iden, ggs_min_inv_iden;

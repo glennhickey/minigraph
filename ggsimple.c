@@ -981,9 +981,9 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
  * more than ggs_cut_gap bp from the next.  No SV of the query, known or new, is then near the cut, and the chains of
  * the two pieces meet there on the reference.  A chain keeps an SV only if the flank before it scores more than the
  * gap costs, so an SV must also be far enough from the cut for its flank on the cut's side to pay for it: within
- * ggs_cut_wide bp, each jump of the diagonal of size s (between blocks of colinear anchors), and each stretch of more
- * than ggs_cut_wide_gap bp without a block (a centromere, satellite or segdup cluster, of size s its length), must be
- * at least 2s + ggs_cut_win bp from the cut.  A target that has no such anchor within a quarter of the piece length
+ * ggs_cut_reach bp, each jump of the diagonal of size s (between blocks of colinear anchors), and each stretch of more
+ * than ggs_cut_desert bp without a block (a centromere, satellite or segdup cluster, of size s its length), must be
+ * at least ggs_cut_sv_mult*s + ggs_cut_win bp from the cut.  A target that has no such anchor within a quarter of the piece length
  * is not cut: its pieces stay one.  The cuts depend on the contig, the graph and the options, not on the threads. */
 
 #define QP_FOREIGN UINT32_MAX // the key of a graph-unique anchor on a non-reference (rank>0) segment
@@ -1058,7 +1058,7 @@ static void qp_win_test(int32_t n, const qp_anc_t *a, uint8_t *ok, int32_t W, in
 // key K, each within D on the diagonal and G on the query of the one before; a block counts if it is long enough, so
 // that a stray anchor does not make an SV.  Between two blocks that count, the SV has the size of the diagonal jump,
 // or of the gap between them if longer than G2; a gap at either end of [rs,re) counts as well.  buf has room for n+1.
-static void qp_clearance(int32_t n, const qp_anc_t *a, uint8_t *ok, uint32_t K, int32_t rs, int32_t re, int32_t W, int32_t G, int32_t D, int32_t G2, int32_t *buf)
+static void qp_clearance(int32_t n, const qp_anc_t *a, uint8_t *ok, uint32_t K, int32_t rs, int32_t re, int32_t W, int32_t G, int32_t D, int32_t G2, double M, int32_t *buf)
 {
 	int32_t i, bst = -1, ben = -1, pqe = rs, lst, len, cnt = 0, has_prev = 0;
 	int64_t pdg = 0, x;
@@ -1076,8 +1076,8 @@ static void qp_clearance(int32_t n, const qp_anc_t *a, uint8_t *ok, uint32_t K, 
 			int32_t es = pqe, ee = a[bst].q;
 			if (has_prev) sz = a[bst].diag > pdg? a[bst].diag - pdg : pdg - a[bst].diag; // the SV before this block
 			if (gap > G2 && gap > sz) sz = gap;
-			if (sz > D) { // forbid cuts within 2sz+W of [es,ee]
-				int64_t lo = es - 2 * sz - W, hi = ee + 2 * sz + W;
+			if (sz > D) { // forbid cuts within M*sz+W of [es,ee]
+				int64_t lo = es - (int64_t)(M * sz) - W, hi = ee + (int64_t)(M * sz) + W;
 				int32_t l, r;
 				for (l = 0, r = n; l < r;) { int32_t m = (l + r) / 2; if (a[m].q < lo) l = m + 1; else r = m; }
 				lst = l;
@@ -1092,7 +1092,7 @@ static void qp_clearance(int32_t n, const qp_anc_t *a, uint8_t *ok, uint32_t K, 
 	}
 	x = re - pqe; // the stretch after the last block that counts
 	if (x > G2 || !has_prev) {
-		int64_t lo = pqe - 2 * x - W;
+		int64_t lo = pqe - (int64_t)(M * x) - W;
 		int32_t l, r;
 		for (l = 0, r = n; l < r;) { int32_t m = (l + r) / 2; if (a[m].q < lo) l = m + 1; else r = m; }
 		if (l < n) ++diff[l], --diff[n];
@@ -1117,7 +1117,7 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 	const mg_idx_t *gi = s->gi;
 	const gfa_t *g = gi->g;
 	const mg_bseq1_t *sq = &s->seq[t->ctg];
-	int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_wide > W? opt->ggs_cut_wide : W, rs, re, i, n, best = -1, sorted = 1;
+	int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_reach > W? opt->ggs_cut_reach : W, rs, re, i, n, best = -1, sorted = 1;
 	int32_t *buf;
 	uint8_t *ok;
 	qp_anc_t *a;
@@ -1177,7 +1177,7 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 		for (i = 0; i < n; ++i)
 			if (a[i].key != K) ok[i] = 0;
 		if (K != QP_FOREIGN)
-			qp_clearance(n, a, ok, K, rs, re, W, opt->ggs_cut_gap, opt->min_var_len - 1, opt->ggs_cut_wide_gap, buf);
+			qp_clearance(n, a, ok, K, rs, re, W, opt->ggs_cut_gap, opt->min_var_len - 1, opt->ggs_cut_desert, opt->ggs_cut_sv_mult, buf);
 	}
 	for (i = 0; i < n; ++i) {
 		int32_t d, db;
