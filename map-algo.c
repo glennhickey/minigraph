@@ -112,16 +112,23 @@ static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ
 KSORT_INIT(heap, mg128_t, heap_lt)
 
 typedef struct {
-	uint32_t n;
+	uint32_t n;      // number of hits, n_fr of them in fr[] and the rest in cr[]
 	uint32_t q_pos, q_span;
 	uint32_t seg_id:31, is_tandem:1;
-	const uint64_t *cr;
+	uint32_t n_fr;
+	const uint64_t *cr, *fr;
 } mg_match_t;
 
-// *mb holds the hits of the minimizers found in a frozen index (see mg_frz_init()), merged with the
-// rest; the caller frees it once it is done with m[]
+// A minimizer's hits may be in two lists, with a frozen index (see mg_frz_init()); one index would give
+// them in mg_idx_merge() order, which next_hit() walks.  With merge, collect_matches() merges them into
+// *mb instead, for a caller that needs one list; the caller frees *mb once it is done with m[].
+static inline uint64_t next_hit(const mg_match_t *q, uint32_t *i, uint32_t *j)
+{
+	return *j == q->n_fr || (*i < q->n - q->n_fr && q->cr[*i] < q->fr[*j])? q->cr[(*i)++] : q->fr[(*j)++];
+}
+
 static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_idx_t *gi, const mg128_v *mv, int64_t *n_a, int *rep_len, int *n_mini_pos, int32_t **mini_pos,
-								   uint64_t **mb)
+								   int merge, uint64_t **mb)
 {
 	int rep_st = 0, rep_en = 0, n_m;
 	size_t i, n_mb = 0, m_mb = 0;
@@ -131,7 +138,7 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 	*mb = 0;
 	KMALLOC(km, *mini_pos, mv->n);
 	m = (mg_match_t*)kmalloc(km, mv->n * sizeof(mg_match_t));
-	if (gi->fz) KMALLOC(km, mb_off, mv->n);
+	if (gi->fz && merge) KMALLOC(km, mb_off, mv->n);
 	for (i = 0, n_m = 0, *rep_len = 0, *n_a = 0; i < mv->n; ++i) {
 		const uint64_t *cr = 0, *fr = 0;
 		mg128_t *p = &mv->a[i];
@@ -146,8 +153,8 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 		}
 		if (t < max_occ && n_fr > 0) { // hits in the frozen part
 			if (t == n_fr) {
-				cr = fr; // and only there
-			} else { // and in the other part: merge them, as one index would list them
+				cr = fr, n_fr = 0; // and only there
+			} else if (merge) { // and in the other part: merge them, as one index would list them
 				if (n_mb + t > m_mb) {
 					m_mb = m_mb? m_mb : 1024;
 					while (m_mb < n_mb + t) m_mb <<= 1;
@@ -155,9 +162,9 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 				}
 				mg_idx_merge(fr, n_fr, cr, t - n_fr, &(*mb)[n_mb]);
 				mb_off[n_m] = n_mb, n_mb += t;
-				cr = 0; // set below, once *mb has stopped moving
+				cr = 0, n_fr = 0; // set below, once *mb has stopped moving
 			}
-		}
+		} else n_fr = 0;
 		if (t >= max_occ) {
 			int en = (q_pos >> 1) + 1, st = en - q_span;
 			if (st > rep_en) {
@@ -167,6 +174,7 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 		} else {
 			mg_match_t *q = &m[n_m++];
 			q->q_pos = q_pos, q->q_span = q_span, q->cr = cr, q->n = t, q->seg_id = p->y >> 32 & 0xff;
+			q->fr = fr, q->n_fr = n_fr;
 			q->is_tandem = 0;
 			if (i > 0 && p->x>>8 == mv->a[i - 1].x>>8) q->is_tandem = 1;
 			if (i < mv->n - 1 && p->x>>8 == mv->a[i + 1].x>>8) q->is_tandem = 1;
@@ -174,7 +182,7 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 			(*mini_pos)[(*n_mini_pos)++] = q_pos>>1;
 		}
 	}
-	if (gi->fz) {
+	if (gi->fz && merge) {
 		int j;
 		for (j = 0; j < n_m; ++j)
 			if (m[j].n > 0 && m[j].cr == 0) m[j].cr = &(*mb)[mb_off[j]];
@@ -194,7 +202,7 @@ static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max
 	mg128_t *a, *heap;
 	uint64_t *mb;
 
-	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, &mb);
+	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, 1, &mb);
 
 	heap = (mg128_t*)kmalloc(km, n_m * sizeof(mg128_t));
 	a = (mg128_t*)kmalloc(km, *n_a * sizeof(mg128_t));
@@ -253,31 +261,31 @@ static mg128_t *collect_seed_hits(void *km, const mg_mapopt_t *opt, int max_occ,
 	mg_match_t *m;
 	mg128_t *a;
 	uint64_t *mb;
-	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, &mb);
+	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, 0, &mb);
 	a = (mg128_t*)kmalloc(km, *n_a * sizeof(mg128_t));
 	for (i = 0, *n_a = 0; i < n_m; ++i) {
 		mg_match_t *q = &m[i];
-		const uint64_t *r = q->cr;
-		uint32_t k;
+		uint32_t k, ir = 0, jf = 0;
 		for (k = 0; k < q->n; ++k) {
-			int32_t rpos = (uint32_t)r[k] >> 1;
+			uint64_t r = next_hit(q, &ir, &jf);
+			int32_t rpos = (uint32_t)r >> 1;
 			mg128_t *p;
 			if (qname && (opt->flag & MG_M_NO_DIAG)) {
-				const gfa_seg_t *s = &gi->g->seg[r[k]>>32];
+				const gfa_seg_t *s = &gi->g->seg[r>>32];
 				const char *gname = s->snid >= 0 && gi->g->sseq? gi->g->sseq[s->snid].name : s->name;
 				int32_t g_pos;
 				if (s->snid >= 0 && gi->g->sseq)
-					gname = gi->g->sseq[s->snid].name, g_pos = s->soff + (uint32_t)r[k];
+					gname = gi->g->sseq[s->snid].name, g_pos = s->soff + (uint32_t)r;
 				else
-					gname = s->name, g_pos = (uint32_t)r[k];
+					gname = s->name, g_pos = (uint32_t)r;
 				if (g_pos == q->q_pos && strcmp(qname, gname) == 0)
 					continue;
 			}
 			p = &a[(*n_a)++];
-			if ((r[k]&1) == (q->q_pos&1)) // forward strand
-				p->x = r[k]>>32<<33 | rpos;
+			if ((r&1) == (q->q_pos&1)) // forward strand
+				p->x = r>>32<<33 | rpos;
 			else // reverse strand
-				p->x = r[k]>>32<<33 | 1ULL<<32 | (gi->g->seg[r[k]>>32].len - (rpos + 1 - q->q_span) - 1);
+				p->x = r>>32<<33 | 1ULL<<32 | (gi->g->seg[r>>32].len - (rpos + 1 - q->q_span) - 1);
 			p->y = (uint64_t)q->q_span << 32 | q->q_pos >> 1;
 			p->y |= (uint64_t)q->seg_id << MG_SEED_SEG_SHIFT;
 			if (q->is_tandem) p->y |= MG_SEED_TANDEM;
