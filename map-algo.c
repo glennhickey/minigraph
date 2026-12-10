@@ -789,8 +789,8 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	if (mg_dbg_flag & MG_DBG_QNAME) {
 		const mg_gc1_stat_t *st = &mg_gc1_stat;
 		print_time(&clk, 3, qname, b->dbg_off, qlen_sum, nt_dbg);
-		fprintf(stderr, "QD\t%s:%d-%d\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f\t%ld\t%ld\t%ld\t%ld\n", qname, b->dbg_off, b->dbg_off + qlen_sum,
-				st->n_lc, st->n_ext, st->nt, st->n_blk, st->rt, st->t_spec, st->cpu_spec, st->crit_spec, st->n_serial, st->cpu_serial,
+		fprintf(stderr, "QD\t%s:%d-%d\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%d\t%.3f\t%ld\t%ld\t%ld\t%ld\n", qname, b->dbg_off, b->dbg_off + qlen_sum,
+				st->n_lc, st->n_ext, st->nt, st->rt, st->t_spec, st->cpu_spec, st->n_serial, st->cpu_serial,
 				(long)st->n_spec, (long)st->n_miss, (long)st->dst_spec, (long)st->dst_dp);
 	}
 	nt_dbg = mg_par_threads(b, opt, qlen_sum);

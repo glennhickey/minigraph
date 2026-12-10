@@ -159,11 +159,10 @@ typedef struct { // --gc-rescue: what the selection of chains after mg_gchain1_d
 void mg_shortest_k_rec(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, mg_sk_rec_t *rec);
 void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t max_k, int32_t n_ev, const mg_sk_event_t *ev);
 typedef struct { // --dbg-qname: what the last mg_gchain1_dp() call on a thread did
-	int32_t n_lc, n_ext, nt, n_blk, n_serial;
+	int32_t n_lc, n_ext, nt, n_serial;
 	double rt;         // wall time of the DP loop, from the start
-	double t_spec;     // wall time of the searches ahead of the DP (all blocks)
+	double t_spec;     // wall time the DP waited for searches ahead of it
 	double cpu_spec;   // CPU time of those searches
-	double crit_spec;  // sum over blocks of the slowest search in the block (CPU)
 	double cpu_serial; // CPU time of the searches the DP made itself (n_serial of them)
 	int64_t n_spec, n_miss;      // lchains searched ahead of the DP, and of those, the ones the DP searched again
 	int64_t dst_spec, dst_dp;    // for the lchains searched ahead: the candidates of those searches, and of the DP's
