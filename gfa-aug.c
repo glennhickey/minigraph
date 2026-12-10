@@ -82,7 +82,9 @@ static gfa_ins_t *gfa_ins_sort(int32_t n_ins, const gfa_ins_t *ins, const char *
 	return sorted;
 }
 
-void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, const char *const* name, const char *const* seq)
+// If old2new is not NULL, it has room for g->n_seg: old2new[j] is set to segment j's new id if j is left whole
+// (it keeps its sequence, by the same pointer), or to -1 if it is split.  The segments added are the others.
+void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, const char *const* name, const char *const* seq, int32_t *old2new)
 {
 	int32_t i, j, k, *scnt, *soff, n_ctg_seg, n_old_seg, n_seg;
 	gfa_split_t *sp;
@@ -91,6 +93,8 @@ void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, 
 	char buf[16];
 	uint64_t t, n_old_arc = g->n_arc, *ins_side, *oldcnt;
 
+	if (old2new)
+		for (j = 0; j < (int32_t)g->n_seg; ++j) old2new[j] = j;
 	if (n_ins <= 0 || n_ctg <= 0) return;
 	ins = gfa_ins_sort(n_ins, ins0, name, seq);
 
@@ -190,6 +194,7 @@ void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, 
 		}
 		++k;
 		oldcnt[j] = (uint64_t)k0 << 32 | (k - k0);
+		if (old2new) old2new[j] = k - k0 == 1? k0 : -1;
 		{ // a segment left whole keeps its frz tag; the pieces of a split one are new
 			int32_t x;
 			for (x = k0; x < k; ++x) seg[x].frz = k - k0 == 1? s->frz : -1;

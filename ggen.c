@@ -120,6 +120,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	ggen_load_t ld;
 	pthread_t tid;
 	mg_frz_t *fz = 0;
+	int32_t *old2new = 0; // what the last file did to the segment ids; see gfa_augment()
 	if (g == 0) return -1;
 	if (n_fn <= 0) return 0;
 	opt.flag |= MG_M_NO_DS; // the ds tag is only used for GAF output
@@ -133,10 +134,15 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 				mg_frz_destroy(fz);
 				fz = 0;
 			}
-			if (fz == 0) fz = mg_frz_init(g, ipt, n_threads);
-		}
-		if ((gi = mg_index_frz(g, ipt, n_threads, &opt, fz)) == 0) {
+			if (fz == 0) {
+				fz = mg_frz_init(g, ipt, n_threads);
+				free(old2new), old2new = 0; // no index to update
+			}
+			gi = fz? mg_index_frz(g, ipt, n_threads, &opt, fz, old2new) : 0;
+		} else gi = mg_index(g, ipt, n_threads, &opt);
+		if (gi == 0) {
 			mg_frz_destroy(fz);
+			free(old2new);
 			return -1;
 		}
 		pthread_join(tid, 0);
@@ -145,6 +151,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 			ld.fn = fn[i+1];
 			pthread_create(&tid, 0, ggen_load_thread, &ld);
 		}
+		if (fz) KREALLOC(0, old2new, g->n_seg);
 		if ((go->flag & MG_G_PIECES) && (opt0->flag & MG_M_CIGAR)) { // map long contigs as pieces; ggsimple puts them together
 			maprst_t pr;
 			mg_qpiece_t *pc;
@@ -152,20 +159,21 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 			pr.seq = mg_qpiece_split(gi, go, r->n_seq, r->seq, n_threads, &pr.n_seq, &pc); // views into r->seq[]
 			KCALLOC(0, pr.gcs, pr.n_seq);
 			ggen_map(gi, &opt, &pr, n_threads);
-			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc, gi->sm);
+			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc, gi->sm, old2new);
 			for (j = 0; j < pr.n_seq; ++j) mg_gchain_free(pr.gcs[j]);
 			free(pr.gcs); free(pr.seq); free(pc);
 		} else {
 			ggen_map(gi, &opt, r, n_threads);
 			if (opt0->flag & MG_M_CIGAR)
-				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0, gi->sm);
+				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0, gi->sm, old2new);
 			else
-				mg_ggsimple(0, go, g, r->n_seq, r->seq, r->gcs);
+				mg_ggsimple(0, go, g, r->n_seq, r->seq, r->gcs, old2new);
 		}
 		mg_free_maprst(r);
-		mg_idx_destroy(gi);
+		if (fz == 0) mg_idx_destroy(gi); // fz keeps its index, to update it for the next file
 	}
 	mg_frz_destroy(fz);
+	free(old2new);
 	return 0;
 }
 

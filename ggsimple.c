@@ -109,7 +109,14 @@ int32_t mg_gc_index(void *km, int min_mapq, int min_map_len, int min_depth_len, 
  * Graph augmentation *
  **********************/
 
-void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs)
+static void gg_map_init(const gfa_t *g, int32_t *old2new) // the segment map if the graph is left unchanged
+{
+	int32_t j;
+	if (old2new)
+		for (j = 0; j < (int32_t)g->n_seg; ++j) old2new[j] = j;
+}
+
+void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, int32_t *old2new)
 {
 	int32_t t, i, j, *soff, *qoff, max_acnt, *sc, m_ovlp = 0, *ovlp = 0, n_ins, m_ins, n_inv;
 	int32_t l_pseq, m_pseq;
@@ -119,6 +126,7 @@ void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const
 	gfa_ins_t *ins;
 	char *pseq;
 
+	gg_map_init(g, old2new);
 	max_acnt = mg_gc_index(km, opt->min_mapq, opt->min_map_len, opt->min_depth_len, g, n_seq, gcs, &a_dens, &soff, &qoff, &sintv, &qintv);
 	if (max_acnt == 0) return;
 
@@ -303,7 +311,7 @@ void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const
 		for (i = 0; i < n_seq; ++i)
 			names[i] = seq[i].name, seqs[i] = seq[i].seq;
 		n_ins = gfa_ins_filter(g, n_ins, ins);
-		gfa_augment(g, n_ins, ins, n_seq, (const char*const*)names, (const char*const*)seqs);
+		gfa_augment(g, n_ins, ins, n_seq, (const char*const*)names, (const char*const*)seqs, old2new);
 		kfree(km, ins);
 		kfree(km, names);
 		kfree(km, seqs);
@@ -767,7 +775,8 @@ static int gg_skip_end(const mg_skipm_t *sm, const gfa_t *g, uint32_t v, int32_t
 	return mg_skipm_hit(sm, g, (uint64_t)(v>>1)<<32 | (uint32_t)off<<1);
 }
 
-void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc, const mg_skipm_t *sm)
+void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc, const mg_skipm_t *sm,
+					   int32_t *old2new)
 {
 	int32_t t, i, *soff = 0, *qoff = 0, max_acnt, m_ovlp = 0, *ovlp = 0, n_ins = 0, m_ins, n_inv, n_end = 0, n_sup = 0, n_skip = 0;
 	int32_t l_pseq, m_pseq;
@@ -776,6 +785,7 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 	gfa_ins_t *ins;
 	char *pseq;
 
+	gg_map_init(g, old2new);
 	m_ins = n_ins = 0, ins = 0;
 	if (opt->flag & MG_G_ENDS) // before indexing, so that the chains they suppress are left out of the index
 		n_end = gg_end_events(km, opt, g, n_seq, seq, gcs, pc, &ins, &n_ins, &m_ins, &n_sup);
@@ -968,7 +978,7 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 				names[i] = seq[i].name, seqs[i] = seq[i].seq;
 		}
 		n_ins = gfa_ins_filter(g, n_ins, ins);
-		gfa_augment(g, n_ins, ins, n_ctg, (const char*const*)names, (const char*const*)seqs);
+		gfa_augment(g, n_ins, ins, n_ctg, (const char*const*)names, (const char*const*)seqs, old2new);
 		kfree(km, ins);
 		kfree(km, names);
 		kfree(km, seqs);
