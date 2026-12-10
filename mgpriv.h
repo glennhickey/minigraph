@@ -28,6 +28,36 @@
 
 #define MG_MAX_SHORT_K  15
 
+typedef struct mg_skipm_s { // what --ggs-skip leaves out, on one version of the graph: see mg_skipm_init()
+	uint8_t *mark; // per segment: 0 kept, 1 left out, 2 a reference segment that an interval cuts
+	int32_t n_sseq;
+	int32_t *n_iv; // per stable name: number of intervals on it
+	uint64_t **iv; // per stable name: its intervals, as st<<32|en, sorted and merged
+} mg_skipm_t;
+
+static inline int32_t mg_skipm_first(const uint64_t *iv, int32_t n, int32_t pos) // the first interval ending after pos, or n
+{
+	int32_t l = 0, r = n;
+	while (l < r) {
+		int32_t m = (l + r) / 2;
+		if ((int32_t)(uint32_t)iv[m] <= pos) l = m + 1;
+		else r = m;
+	}
+	return l;
+}
+
+static inline int mg_skipm_hit(const mg_skipm_t *sm, const gfa_t *g, uint64_t r) // is index hit r (segment<<32 | pos<<1 | strand) left out?
+{
+	const gfa_seg_t *s;
+	int32_t pos, l, n;
+	if (sm->mark[r>>32] != 2) return sm->mark[r>>32];
+	s = &g->seg[r>>32];
+	pos = s->soff + (int32_t)((uint32_t)r>>1); // the minimizer's last base
+	n = sm->n_iv[s->snid];
+	l = mg_skipm_first(sm->iv[s->snid], n, pos);
+	return l < n && (int32_t)(sm->iv[s->snid][l]>>32) <= pos;
+}
+
 #ifndef KSTRING_T
 #define KSTRING_T kstring_t
 typedef struct __kstring_t {
@@ -56,6 +86,17 @@ typedef struct {
 	int32_t pre;
 } mg_pathv_t;
 
+typedef struct { // mg_shortest_k() takes destination vertex v out of the heap, as its pop-th vertex: see mg_shortest_k_rec()
+	uint32_t v, hash;
+	int32_t dist, pop, is_0;
+} mg_sk_event_t;
+
+typedef struct {
+	void *km; // arena of a[]
+	int32_t n, m, fail;
+	mg_sk_event_t *a;
+} mg_sk_rec_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -78,8 +119,19 @@ void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, i
 const uint64_t *mg_idx_hget(const void *h_, const uint64_t *q, int suflen, uint64_t minier, int *n);
 void mg_idx_hfree(void *h_);
 
+// With a frozen index (gi->fz set; see mg_index_frz()), mg_idx_get() returns only gi's own hits: a
+// minimizer's hits are those of mg_idx_get(gi) and mg_idx_get(gi->fz) together, which
+// mg_idx_merge() puts back in one sorted list.  gi->occ already counts both.
 const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n);
+void mg_idx_merge(const uint64_t *fr, int32_t n_fr, const uint64_t *r, int32_t n_r, uint64_t *out);
 void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[]);
+
+// the part of the index graph generation does not rebuild for every input file
+typedef struct mg_frz_s mg_frz_t;
+mg_frz_t *mg_frz_init(gfa_t *g, const mg_idxopt_t *io, int n_threads);
+int mg_frz_update(mg_frz_t *fz, const gfa_t *g, int n_threads);
+void mg_frz_destroy(mg_frz_t *fz);
+mg_idx_t *mg_index_frz(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo, const mg_frz_t *fz);
 
 uint64_t *mg_chain_backtrack(void *km, int64_t n, const int32_t *f, const int64_t *p, int32_t *v, int32_t *t, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
 							 int32_t extra_u, int32_t *n_u_, int32_t *n_v_);
@@ -95,12 +147,17 @@ typedef struct { // --gc-rescue: what the selection of chains after mg_gchain1_d
 	float mask_level, pri_ratio;
 	int32_t min_diff, best_n, min_gc_cnt, min_gc_score;
 } mg_gc_rescue_t;
+void mg_shortest_k_rec(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, mg_sk_rec_t *rec);
+void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t max_k, int32_t n_ev, const mg_sk_event_t *ev);
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
-					  const mg_gc_rescue_t *rescue);
+					  const mg_gc_rescue_t *rescue, int n_threads);
+mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk);
+void mg_skipm_destroy(mg_skipm_t *sm);
+
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
-							int32_t gdp_max_ed, int32_t gdp_drop, int32_t n_seg, const char *qseq, int n_threads);
+							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int32_t n_seg, const char *qseq, int n_threads);
 void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char *qseq, mg_gchains_t *gt, const char *qname, const mg_mapopt_t *mo, int n_threads);
 void mg_gchain_gen_ds(void *km, const gfa_t *g, const gfa_edseq_t *es, const char *qseq, mg_gchains_t *gt);
 void mg_gchain_free(mg_gchains_t *gs);

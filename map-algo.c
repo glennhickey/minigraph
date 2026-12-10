@@ -112,26 +112,59 @@ static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ
 KSORT_INIT(heap, mg128_t, heap_lt)
 
 typedef struct {
-	uint32_t n;
+	uint32_t n;      // number of hits, n_fr of them in fr[] and the rest in cr[]
 	uint32_t q_pos, q_span;
 	uint32_t seg_id:31, is_tandem:1;
-	const uint64_t *cr;
+	uint32_t n_fr;
+	const uint64_t *cr, *fr;
 } mg_match_t;
 
-static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_idx_t *gi, const mg128_v *mv, int64_t *n_a, int *rep_len, int *n_mini_pos, int32_t **mini_pos)
+// A minimizer's hits may be in two lists, with a frozen index (see mg_frz_init()); one index would give
+// them in mg_idx_merge() order, which next_hit() walks.  With merge, collect_matches() merges them into
+// *mb instead, for a caller that needs one list; the caller frees *mb once it is done with m[].
+static inline uint64_t next_hit(const mg_match_t *q, uint32_t *i, uint32_t *j)
+{
+	return *j == q->n_fr || (*i < q->n - q->n_fr && q->cr[*i] < q->fr[*j])? q->cr[(*i)++] : q->fr[(*j)++];
+}
+
+static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_idx_t *gi, const mg128_v *mv, int64_t *n_a, int *rep_len, int *n_mini_pos, int32_t **mini_pos,
+								   int merge, uint64_t **mb)
 {
 	int rep_st = 0, rep_en = 0, n_m;
-	size_t i;
+	size_t i, n_mb = 0, m_mb = 0;
+	int64_t *mb_off = 0;
 	mg_match_t *m;
 	*n_mini_pos = 0;
+	*mb = 0;
 	KMALLOC(km, *mini_pos, mv->n);
 	m = (mg_match_t*)kmalloc(km, mv->n * sizeof(mg_match_t));
+	if (gi->fz && merge) KMALLOC(km, mb_off, mv->n);
 	for (i = 0, n_m = 0, *rep_len = 0, *n_a = 0; i < mv->n; ++i) {
-		const uint64_t *cr = 0;
+		const uint64_t *cr = 0, *fr = 0;
 		mg128_t *p = &mv->a[i];
 		uint32_t q_pos = (uint32_t)p->y, q_span = p->x & 0xff;
-		int t = INT32_MAX; // a minimizer flagged by mm_seed_mz_flt() is repetitive by definition
-		if (!(p->y & MG_MINI_FLT)) cr = mg_idx_get(gi, p->x>>8, &t);
+		int t = INT32_MAX, n_fr = 0; // a minimizer flagged by mm_seed_mz_flt() is repetitive by definition
+		if (!(p->y & MG_MINI_FLT)) {
+			cr = mg_idx_get(gi, p->x>>8, &t);
+			if (gi->fz) {
+				fr = mg_idx_get(gi->fz, p->x>>8, &n_fr);
+				t += n_fr;
+			}
+		}
+		if (t < max_occ && n_fr > 0) { // hits in the frozen part
+			if (t == n_fr) {
+				cr = fr, n_fr = 0; // and only there
+			} else if (merge) { // and in the other part: merge them, as one index would list them
+				if (n_mb + t > m_mb) {
+					m_mb = m_mb? m_mb : 1024;
+					while (m_mb < n_mb + t) m_mb <<= 1;
+					KREALLOC(km, *mb, m_mb);
+				}
+				mg_idx_merge(fr, n_fr, cr, t - n_fr, &(*mb)[n_mb]);
+				mb_off[n_m] = n_mb, n_mb += t;
+				cr = 0, n_fr = 0; // set below, once *mb has stopped moving
+			}
+		} else n_fr = 0;
 		if (t >= max_occ) {
 			int en = (q_pos >> 1) + 1, st = en - q_span;
 			if (st > rep_en) {
@@ -141,12 +174,19 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 		} else {
 			mg_match_t *q = &m[n_m++];
 			q->q_pos = q_pos, q->q_span = q_span, q->cr = cr, q->n = t, q->seg_id = p->y >> 32 & 0xff;
+			q->fr = fr, q->n_fr = n_fr;
 			q->is_tandem = 0;
 			if (i > 0 && p->x>>8 == mv->a[i - 1].x>>8) q->is_tandem = 1;
 			if (i < mv->n - 1 && p->x>>8 == mv->a[i + 1].x>>8) q->is_tandem = 1;
 			*n_a += q->n;
 			(*mini_pos)[(*n_mini_pos)++] = q_pos>>1;
 		}
+	}
+	if (gi->fz && merge) {
+		int j;
+		for (j = 0; j < n_m; ++j)
+			if (m[j].n > 0 && m[j].cr == 0) m[j].cr = &(*mb)[mb_off[j]];
+		kfree(km, mb_off);
 	}
 	*rep_len += rep_en - rep_st;
 	*_n_m = n_m;
@@ -160,8 +200,9 @@ static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max
 	int64_t n_for = 0, n_rev = 0;
 	mg_match_t *m;
 	mg128_t *a, *heap;
+	uint64_t *mb;
 
-	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos);
+	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, 1, &mb);
 
 	heap = (mg128_t*)kmalloc(km, n_m * sizeof(mg128_t));
 	a = (mg128_t*)kmalloc(km, *n_a * sizeof(mg128_t));
@@ -180,17 +221,19 @@ static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max
 		uint64_t r = heap->x;
 		int32_t rpos = (uint32_t)r >> 1;
 		// TODO: skip anchor if MG_F_NO_DIAL
-		if ((r&1) == (q->q_pos&1)) { // forward strand
-			p = &a[n_for++];
-			p->x = r>>32<<33 | rpos;
-		} else { // reverse strand; TODO: more testing needed for this block
-			p = &a[(*n_a) - (++n_rev)];
-			p->x = r>>32<<33 | 1ULL<<32 | (gi->g->seg[r>>32].len - (rpos + 1 - q->q_span) - 1);
+		if (gi->sm == 0 || !mg_skipm_hit(gi->sm, gi->g, r)) { // not left out by --ggs-skip
+			if ((r&1) == (q->q_pos&1)) { // forward strand
+				p = &a[n_for++];
+				p->x = r>>32<<33 | rpos;
+			} else { // reverse strand; TODO: more testing needed for this block
+				p = &a[(*n_a) - (++n_rev)];
+				p->x = r>>32<<33 | 1ULL<<32 | (gi->g->seg[r>>32].len - (rpos + 1 - q->q_span) - 1);
+			}
+			p->y = (uint64_t)q->q_span << 32 | q->q_pos >> 1;
+			p->y |= (uint64_t)q->seg_id << MG_SEED_SEG_SHIFT;
+			if (q->is_tandem) p->y |= MG_SEED_TANDEM;
+			p->y |= (uint64_t)(q->n < 255? q->n : 255) << MG_SEED_OCC_SHIFT;
 		}
-		p->y = (uint64_t)q->q_span << 32 | q->q_pos >> 1;
-		p->y |= (uint64_t)q->seg_id << MG_SEED_SEG_SHIFT;
-		if (q->is_tandem) p->y |= MG_SEED_TANDEM;
-		p->y |= (uint64_t)(q->n < 255? q->n : 255) << MG_SEED_OCC_SHIFT;
 		// update the heap
 		if ((uint32_t)heap->y < q->n - 1) {
 			++heap[0].y;
@@ -202,6 +245,7 @@ static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max
 		ks_heapdown_heap(0, heap_size, heap);
 	}
 	kfree(km, m);
+	kfree(km, mb);
 	kfree(km, heap);
 
 	// reverse anchors on the reverse strand, as they are in the descending order
@@ -218,31 +262,33 @@ static mg128_t *collect_seed_hits(void *km, const mg_mapopt_t *opt, int max_occ,
 	int i, n_m;
 	mg_match_t *m;
 	mg128_t *a;
-	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos);
+	uint64_t *mb;
+	m = collect_matches(km, &n_m, max_occ, gi, mv, n_a, rep_len, n_mini_pos, mini_pos, 0, &mb);
 	a = (mg128_t*)kmalloc(km, *n_a * sizeof(mg128_t));
 	for (i = 0, *n_a = 0; i < n_m; ++i) {
 		mg_match_t *q = &m[i];
-		const uint64_t *r = q->cr;
-		uint32_t k;
+		uint32_t k, ir = 0, jf = 0;
 		for (k = 0; k < q->n; ++k) {
-			int32_t rpos = (uint32_t)r[k] >> 1;
+			uint64_t r = next_hit(q, &ir, &jf);
+			int32_t rpos = (uint32_t)r >> 1;
 			mg128_t *p;
+			if (gi->sm && mg_skipm_hit(gi->sm, gi->g, r)) continue; // left out by --ggs-skip
 			if (qname && (opt->flag & MG_M_NO_DIAG)) {
-				const gfa_seg_t *s = &gi->g->seg[r[k]>>32];
+				const gfa_seg_t *s = &gi->g->seg[r>>32];
 				const char *gname = s->snid >= 0 && gi->g->sseq? gi->g->sseq[s->snid].name : s->name;
 				int32_t g_pos;
 				if (s->snid >= 0 && gi->g->sseq)
-					gname = gi->g->sseq[s->snid].name, g_pos = s->soff + (uint32_t)r[k];
+					gname = gi->g->sseq[s->snid].name, g_pos = s->soff + (uint32_t)r;
 				else
-					gname = s->name, g_pos = (uint32_t)r[k];
+					gname = s->name, g_pos = (uint32_t)r;
 				if (g_pos == q->q_pos && strcmp(qname, gname) == 0)
 					continue;
 			}
 			p = &a[(*n_a)++];
-			if ((r[k]&1) == (q->q_pos&1)) // forward strand
-				p->x = r[k]>>32<<33 | rpos;
+			if ((r&1) == (q->q_pos&1)) // forward strand
+				p->x = r>>32<<33 | rpos;
 			else // reverse strand
-				p->x = r[k]>>32<<33 | 1ULL<<32 | (gi->g->seg[r[k]>>32].len - (rpos + 1 - q->q_span) - 1);
+				p->x = r>>32<<33 | 1ULL<<32 | (gi->g->seg[r>>32].len - (rpos + 1 - q->q_span) - 1);
 			p->y = (uint64_t)q->q_span << 32 | q->q_pos >> 1;
 			p->y |= (uint64_t)q->seg_id << MG_SEED_SEG_SHIFT;
 			if (q->is_tandem) p->y |= MG_SEED_TANDEM;
@@ -250,6 +296,7 @@ static mg128_t *collect_seed_hits(void *km, const mg_mapopt_t *opt, int max_occ,
 		}
 	}
 	kfree(km, m);
+	kfree(km, mb);
 	radix_sort_128x(a, a + (*n_a));
 	return a;
 }
@@ -528,9 +575,9 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	gc_rescue.min_gc_cnt = opt->min_gc_cnt, gc_rescue.min_gc_score = opt->min_gc_score; // as mg_gchain_gen(), mg_gchain_set_parent() and mg_gchain_flt_sub() get them below
 	n_gc = mg_gchain1_dp(b->km, gi->g, &n_lc, lc, qlen_sum, opt->bw_long, opt->bw_long, opt->bw_long, opt->max_gc_skip, opt->ref_bonus,
 						 chn_pen_gap, chn_pen_skip, opt->gc_mask_level >= 0.0f? opt->gc_mask_level : opt->mask_level, opt->gc_max_del, opt->gc_del_cap, a, &u,
-						 opt->gc_rescue? &gc_rescue : 0);
+						 opt->gc_rescue? &gc_rescue : 0, mg_par_threads(b, opt, qlen_sum));
 	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 3, qname);
-	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, n_segs, seq_cat,
+	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, opt->gdp_max_iter, n_segs, seq_cat,
 						   mg_par_threads(b, opt, qlen_sum)); // the gap-count threshold is inside
 	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 4, qname);
 	gcs[0]->rep_len = rep_len;

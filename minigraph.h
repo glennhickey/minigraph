@@ -40,15 +40,20 @@
 #define MG_G_CALL         0x8
 #define MG_G_SELF_OVLP    0x10
 #define MG_G_ENDS         0x20 // with -c, add a query's overhang past a reference chromosome end as a one-sided tip (an end event)
+#define MG_G_PIECES       0x40 // with -c, map a long contig as pieces cut at clean anchors, in parallel
+#define MG_G_NO_FROZEN    0x80 // re-index the whole graph for every input file, rather than only what graph generation can change
 
 typedef struct { uint64_t x, y; } mg128_t;
 typedef struct { size_t n, m; mg128_t *a; } mg128_v;
 typedef struct { int32_t n, m; uint32_t *a; } mg32_v;
 typedef struct { int32_t n, m; uint64_t *a; } mg64_v;
 
+typedef struct mg_skip_s mg_skip_t; // reference intervals graph generation leaves out of mapping (--ggs-skip)
+
 typedef struct {
 	int w, k;
 	int bucket_bits;
+	const mg_skip_t *skip; // if set, the index's hits in these reference intervals are not used (see mg_skip_read())
 } mg_idxopt_t;
 
 typedef struct {
@@ -71,6 +76,7 @@ typedef struct {
 	int min_lc_cnt, min_lc_score;
 	int min_gc_cnt, min_gc_score;
 	int gdp_max_ed, gdp_drop, par_align, lc_max_trim, lc_max_occ;
+	int64_t gdp_max_iter; // bridging: GWFA gives up on a gap after this many iterations (then shortest-k bridges it); 0 for no cap
 	float mask_level;
 	int gc_max_del;      // graph chaining: allow a link between chains that touch or overlap on the query up to this length difference; <= bw_long has no effect
 	float gc_del_cap;    // graph chaining: cap the linear gap cost of such a link; negative to disable
@@ -100,16 +106,27 @@ typedef struct {
 	int ggs_tip_min;     // end events: min overhang length beyond the query's telomere repeat
 	int ggs_tip_max;     // end events: max overhang length
 	int ggs_tip_telo;    // end events: the query end must be telomeric over this many outer bp; 0 to not check
+	int ggs_piece_len;   // query pieces: target piece length; contigs under 1.5x this are not cut
+	int ggs_cut_win;     // query pieces: every graph-unique anchor within this many bp of a cut is colinear with it
+	int ggs_cut_gap;     // query pieces: max gap between those anchors
+	int ggs_cut_reach;    // query pieces: SVs are looked for this far from a cut; each must be ggs_cut_sv_mult x its size + ggs_cut_win away
+	float ggs_cut_sv_mult;
+	int ggs_cut_desert;//   ... and so must a stretch of this many bp or more without colinear anchors
+	int ggs_cut_seg;     // query pieces: the cut anchor is at least this many bp from the ends of its segment
 	// scoring for SW check
 	float ggs_max_iden, ggs_min_inv_iden;
 } mg_ggopt_t;
 
-typedef struct {
+typedef struct mg_idx_s {
 	const gfa_t *g;
 	gfa_edseq_t *es;
 	int32_t b, w, k, flag, n_seg;
 	mg64_v occ; // occ.a[c] is the number of distinct minimizers occurring c times
 	struct mg_idx_bucket_s *B; // index (hidden)
+	// graph generation: the segments graph generation has not touched are indexed once, in *fz (see
+	// mg_frz_init()); B indexes the rest, and occ counts both together
+	const struct mg_idx_s *fz;
+	struct mg_skipm_s *sm; // --ggs-skip: which of the hits of this index and of *fz mapping leaves out; owned
 } mg_idx_t;
 
 typedef struct {
@@ -176,6 +193,8 @@ void mg_opt_update(const mg_idx_t *gi, mg_mapopt_t *mo, mg_ggopt_t *go);
 
 // index operations
 mg_idx_t *mg_index(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo); // combine mg_index_core() and mg_opt_update()
+mg_skip_t *mg_skip_read(const char *fn); // a BED of reference intervals (name, start, end); 0 on error
+void mg_skip_destroy(mg_skip_t *sk);
 void mg_idx_destroy(mg_idx_t *gi);
 
 // mapping

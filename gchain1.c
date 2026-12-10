@@ -313,11 +313,187 @@ static void gc_rescue(void *km, const mg_lchain_t *lc, const gc_frag_t *a, int32
 	kfree(km, c);
 }
 
+typedef struct { // what the core loop of mg_gchain1_dp() reads to collect the candidate predecessors of an lchain
+	const gfa_t *g;
+	const mg_lchain_t *lc;
+	const gc_frag_t *a;
+	const mg128_t *an;
+	int32_t qlen, n_ext, max_dist_g, max_dist_q, bw, max_skip, max_dist_g_del, bw_del;
+	float mask_level;
+} gc_param_t;
+
+// Collect the end points potentially reachable from lchain a[i] into (*dst)[], and return how many. The walk back over
+// the candidates stops once more than max_skip of them are the predecessors (p[]) of ones already taken, and t[] marks
+// those predecessors. Only p[j] for j < p_lim count: p_lim = i is the DP; a smaller p_lim gives the same list or a
+// longer one, of which the list for p_lim = i is a prefix, as fewer predecessors are marked at every step.
+static int32_t gc_collect(void *km, const gc_param_t *gp, int32_t i, const int64_t *p, int32_t p_lim, int32_t *t, mg_path_dst_t **dst_, int32_t *m_dst)
+{
+	const gfa_t *g = gp->g;
+	const mg_lchain_t *lc = gp->lc;
+	const gc_frag_t *a = gp->a;
+	const mg128_t *an = gp->an;
+	const gc_frag_t *ai = &a[i];
+	const mg_lchain_t *li = &lc[ai->i];
+	int32_t segi = (an[li->off].y & MG_SEED_SEG_MASK) >> MG_SEED_SEG_SHIFT;
+	int32_t x = li->qs + gp->bw, n_skip = 0, n_dst = 0, j;
+	mg_path_dst_t *dst = *dst_;
+	if (x > gp->qlen) x = gp->qlen;
+	x = find_max(i, a, x);
+	for (j = x; j >= 0; --j) { // collect potential destination vertices
+		const gc_frag_t *aj = &a[j];
+		const mg_lchain_t *lj = &lc[aj->i];
+		mg_path_dst_t *q;
+		int32_t target_dist, segj, dq;
+		if (lj->qs >= li->qs) continue; // lj is contained in li on the query coordinate
+		if (lj->qe > li->qs) { // test overlap on the query
+			int o = lj->qe - li->qs;
+			if (o > (lj->qe - lj->qs) * gp->mask_level || o > (li->qe - li->qs) * gp->mask_level)
+				continue;
+		}
+		dq = li->qs - lj->qe;
+		segj = (an[lj->off + lj->cnt - 1].y & MG_SEED_SEG_MASK) >> MG_SEED_SEG_SHIFT;
+		if (segi == segj) {
+			if (dq > gp->max_dist_q) break; // if query gap too large, stop
+		} else {
+			if (dq > gp->max_dist_g && dq > gp->max_dist_q) break;
+		}
+		if (li->v != lj->v) { // the two linear chains are on two different segments
+			int32_t min_dist = li->rs + (g->seg[lj->v>>1].len - lj->re); // minimal graph gap
+			if (min_dist > gp->max_dist_g_del) continue; // graph gap too large
+			if (segi == segj && min_dist - gp->bw_del > li->qs - lj->qe) continue; // when li->qs < lj->qe, the condition turns to min_dist + (lj->qe - li->qs) > bw, which is desired
+			target_dist = mg_target_dist(g, lj, li);
+			if (target_dist < 0) continue; // this may happen if the query overlap is far too large
+		} else if (lj->rs >= li->rs || lj->re >= li->re) { // not colinear
+			continue;
+		} else {
+			int32_t dr = li->rs - lj->re, w = dr > dq? dr - dq : dq - dr;
+			if (segi == segj && w > gp->bw_del) continue; // test bandwidth
+			if (dr > gp->max_dist_g_del || dr < -gp->max_dist_g_del) continue;
+			if (lj->re > li->rs) { // test overlap on the graph segment
+				int o = lj->re - li->rs;
+				if (o > (lj->re - lj->rs) * gp->mask_level || o > (li->re - li->rs) * gp->mask_level)
+					continue;
+			}
+			target_dist = mg_target_dist(g, lj, li);
+		}
+		if (n_dst == *m_dst) KEXPAND(km, dst, *m_dst); // TODO: watch out the quadratic behavior!
+		q = &dst[n_dst++];
+		memset(q, 0, sizeof(mg_path_dst_t));
+		q->inner = (li->v == lj->v);
+		q->v = lj->v^1;
+		q->meta = j;
+		q->qlen = li->qs - lj->qe;
+		q->target_dist = target_dist;
+		q->target_hash = 0;
+		q->check_hash = 0;
+		if (t[j] == i) {
+			if (++n_skip > gp->max_skip)
+				break;
+		}
+		if (j < p_lim && p[j] >= 0) t[p[j]] = i;
+	}
+	*dst_ = dst;
+	return n_dst;
+}
+
+/*****************************************************************************
+ * The searches of the graph chaining DP in parallel
+ *
+ * Nearly all the time of mg_gchain1_dp() is in mg_shortest_k(), which finds
+ * the paths from lchain i back to its candidate predecessors; it depends on
+ * the DP only through the candidate list, which gc_collect() cuts short using
+ * the predecessors p[] of earlier lchains. For a block of lchains [i0,i1),
+ * the searches run in parallel ahead of the DP on the lists collected with
+ * p[j] for j < i0 only, which hold the DP's lists as prefixes, and record
+ * what they visit (mg_shortest_k_rec()). The DP then runs unchanged, except
+ * that for each lchain it replays the recorded search for its own list
+ * (mg_shortest_k_replay()) instead of searching, if that list is a prefix of
+ * the searched one, as it always should be. The results, and so the chains,
+ * are the same whatever the number of threads.
+ *****************************************************************************/
+
+#ifndef MG_GC1_PAR_MIN
+#define MG_GC1_PAR_MIN   256 // don't thread the graph chaining of fewer lchains than this
+#endif
+#ifndef MG_GC1_PAR_BLOCK
+#define MG_GC1_PAR_BLOCK 8   // lchains per thread in a block
+#endif
+
+typedef struct {
+	int32_t n_dst, n_ev, fail;
+	mg_path_dst_t *dst; // the candidates collected with p[j] for j < i0
+	mg_sk_event_t *ev;  // what the search for them recorded
+	void *km;           // the arena of dst and ev
+} gc_spec_t;
+
+typedef struct {
+	void *km;
+	int32_t *t; // the worker's own predecessor marks
+	mg_path_dst_t *dst;
+	int32_t m_dst;
+} gc_worker_t;
+
+typedef struct {
+	const gc_param_t *gp;
+	const int64_t *p;
+	int32_t i0;
+	gc_spec_t *spec;
+	gc_worker_t *w;
+} gc_par_t;
+
+static void gc_spec_worker(void *data, long k, int tid) // kt_for() callback: lchain i0+k
+{
+	gc_par_t *s = (gc_par_t*)data;
+	const gc_param_t *gp = s->gp;
+	gc_worker_t *w = &s->w[tid];
+	gc_spec_t *sp = &s->spec[k];
+	int32_t i = s->i0 + k, j;
+	const mg_lchain_t *li = &gp->lc[gp->a[i].i];
+	mg_sk_rec_t rec;
+	if (w->km == 0) {
+		w->km = km_init(); // malloc-backed; the caller's arena is not thread-safe
+		KMALLOC(w->km, w->t, gp->n_ext);
+		for (j = 0; j < gp->n_ext; ++j) w->t[j] = -1;
+	}
+	memset(sp, 0, sizeof(gc_spec_t));
+	sp->km = w->km;
+	sp->n_dst = gc_collect(w->km, gp, i, s->p, s->i0, w->t, &w->dst, &w->m_dst);
+	if (sp->n_dst == 0) return;
+	KMALLOC(w->km, sp->dst, sp->n_dst);
+	memcpy(sp->dst, w->dst, sp->n_dst * sizeof(mg_path_dst_t));
+	memset(&rec, 0, sizeof(rec));
+	rec.km = w->km;
+	mg_shortest_k_rec(w->km, gp->g, li->v^1, sp->n_dst, sp->dst, gp->max_dist_g + (gp->g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, &rec);
+	sp->n_ev = rec.n, sp->ev = rec.a, sp->fail = rec.fail;
+}
+
+static void gc_spec_free(int32_t n, gc_spec_t *spec)
+{
+	int32_t k;
+	for (k = 0; k < n; ++k) {
+		kfree(spec[k].km, spec[k].dst);
+		kfree(spec[k].km, spec[k].ev);
+		spec[k].dst = 0, spec[k].ev = 0;
+	}
+}
+
+// whether dst[0..n) are sp->dst[0..n): the same candidates, so that the recorded search applies to them
+static int gc_spec_match(int32_t n, const mg_path_dst_t *dst, const gc_spec_t *sp)
+{
+	int32_t k;
+	if (sp->fail || n > sp->n_dst) return 0;
+	for (k = 0; k < n; ++k) {
+		const mg_path_dst_t *x = &dst[k], *y = &sp->dst[k];
+		if (x->meta != y->meta || x->v != y->v || x->inner != y->inner || x->target_dist != y->target_dist) return 0;
+	}
+	return 1;
+}
+
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
-					  const mg_gc_rescue_t *rescue)
+					  const mg_gc_rescue_t *rescue, int n_threads)
 {
-	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_;
+	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_, nt = 0, i0 = 0, i1 = 0;
 	int32_t *f, *v, *t;
 	int64_t *p;
 	uint64_t *u;
@@ -325,6 +501,10 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 	gc_frag_t *a;
 	mg_lchain_t *swap;
 	char *qs;
+	gc_param_t gp;
+	gc_par_t par;
+	gc_spec_t *spec = 0;
+	gc_worker_t *wk = 0;
 	int32_t max_dist_g_del = max_dist_g > max_del? max_dist_g : max_del; // candidate limits, widened for long deletions; cal_sc() still caps the length difference at bw unless the chains touch on the query, but not the graph distance
 	int32_t bw_del = bw > max_del? bw : max_del;
 
@@ -360,75 +540,35 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 	KMALLOC(km, p, n_ext);
 	KCALLOC(km, t, n_ext);
 
+	gp.g = g, gp.lc = lc, gp.a = a, gp.an = an, gp.qlen = qlen, gp.n_ext = n_ext;
+	gp.max_dist_g = max_dist_g, gp.max_dist_q = max_dist_q, gp.bw = bw, gp.max_skip = max_skip;
+	gp.max_dist_g_del = max_dist_g_del, gp.bw_del = bw_del, gp.mask_level = mask_level;
+	if (n_threads > 1 && n_ext >= MG_GC1_PAR_MIN) {
+		nt = n_threads;
+		KCALLOC(km, spec, nt * MG_GC1_PAR_BLOCK);
+		KCALLOC(km, wk, nt);
+		par.gp = &gp, par.p = p, par.spec = spec, par.w = wk;
+	}
+
 	KMALLOC(km, qs, max_dist_q + 1);
 	m_dst = n_dst = 0, dst = 0;
 	for (i = 0; i < n_ext; ++i) { // core loop
 		gc_frag_t *ai = &a[i];
 		mg_lchain_t *li = &lc[ai->i];
-		int32_t segi = (an[li->off].y & MG_SEED_SEG_MASK) >> MG_SEED_SEG_SHIFT;
-		{ // collect end points potentially reachable from _i_
-			int32_t x = li->qs + bw, n_skip = 0;
-			if (x > qlen) x = qlen;
-			x = find_max(i, a, x);
-			n_dst = 0;
-			for (j = x; j >= 0; --j) { // collect potential destination vertices
-				gc_frag_t *aj = &a[j];
-				mg_lchain_t *lj = &lc[aj->i];
-				mg_path_dst_t *q;
-				int32_t target_dist, segj, dq;
-				if (lj->qs >= li->qs) continue; // lj is contained in li on the query coordinate
-				if (lj->qe > li->qs) { // test overlap on the query
-					int o = lj->qe - li->qs;
-					if (o > (lj->qe - lj->qs) * mask_level || o > (li->qe - li->qs) * mask_level)
-						continue;
-				}
-				dq = li->qs - lj->qe;
-				segj = (an[lj->off + lj->cnt - 1].y & MG_SEED_SEG_MASK) >> MG_SEED_SEG_SHIFT;
-				if (segi == segj) {
-					if (dq > max_dist_q) break; // if query gap too large, stop
-				} else {
-					if (dq > max_dist_g && dq > max_dist_q) break;
-				}
-				if (li->v != lj->v) { // the two linear chains are on two different segments
-					int32_t min_dist = li->rs + (g->seg[lj->v>>1].len - lj->re); // minimal graph gap
-					if (min_dist > max_dist_g_del) continue; // graph gap too large
-					if (segi == segj && min_dist - bw_del > li->qs - lj->qe) continue; // when li->qs < lj->qe, the condition turns to min_dist + (lj->qe - li->qs) > bw, which is desired
-					target_dist = mg_target_dist(g, lj, li);
-					if (target_dist < 0) continue; // this may happen if the query overlap is far too large
-				} else if (lj->rs >= li->rs || lj->re >= li->re) { // not colinear
-					continue;
-				} else {
-					int32_t dr = li->rs - lj->re, w = dr > dq? dr - dq : dq - dr;
-					if (segi == segj && w > bw_del) continue; // test bandwidth
-					if (dr > max_dist_g_del || dr < -max_dist_g_del) continue;
-					if (lj->re > li->rs) { // test overlap on the graph segment
-						int o = lj->re - li->rs;
-						if (o > (lj->re - lj->rs) * mask_level || o > (li->re - li->rs) * mask_level)
-							continue;
-					}
-					target_dist = mg_target_dist(g, lj, li);
-				}
-				if (n_dst == m_dst) KEXPAND(km, dst, m_dst); // TODO: watch out the quadratic behavior!
-				q = &dst[n_dst++];
-				memset(q, 0, sizeof(mg_path_dst_t));
-				q->inner = (li->v == lj->v);
-				q->v = lj->v^1;
-				q->meta = j;
-				q->qlen = li->qs - lj->qe;
-				q->target_dist = target_dist;
-				q->target_hash = 0;
-				q->check_hash = 0;
-				if (t[j] == i) {
-					if (++n_skip > max_skip)
-						break;
-				}
-				if (p[j] >= 0) t[p[j]] = i;
-			}
+		if (nt > 0 && i == i1) { // search the next block ahead of the DP
+			gc_spec_free(i1 - i0, spec);
+			i0 = i, i1 = i0 + nt * MG_GC1_PAR_BLOCK < n_ext? i0 + nt * MG_GC1_PAR_BLOCK : n_ext;
+			par.i0 = i0;
+			kt_for(nt, gc_spec_worker, &par, i1 - i0);
 		}
+		n_dst = gc_collect(km, &gp, i, p, i, t, &dst, &m_dst); // collect end points potentially reachable from _i_
 		{ // confirm reach-ability
 			int32_t k;
 			// test reach-ability without sequences
-			mg_shortest_k(km, g, li->v^1, n_dst, dst, max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
+			if (nt > 0 && gc_spec_match(n_dst, dst, &spec[i - i0]))
+				mg_shortest_k_replay(km, n_dst, dst, MG_MAX_SHORT_K, spec[i - i0].n_ev, spec[i - i0].ev);
+			else
+				mg_shortest_k(km, g, li->v^1, n_dst, dst, max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
 			// remove unreachable destinations
 			for (j = k = 0; j < n_dst; ++j) {
 				mg_path_dst_t *dj = &dst[j];
@@ -462,6 +602,13 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 			v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f;
 			if (mg_dbg_flag & MG_DBG_GC1) fprintf(stderr, " [opt:%d] opt=%d, max_f=%d\n", ai->i, max_j, max_f);
 		}
+	}
+	if (nt > 0) {
+		gc_spec_free(i1 - i0, spec);
+		for (i = 0; i < nt; ++i)
+			if (wk[i].km) km_destroy(wk[i].km);
+		kfree(km, wk);
+		kfree(km, spec);
 	}
 	kfree(km, dst);
 	kfree(km, qs);
@@ -564,6 +711,7 @@ typedef struct {
 	const gfa_edseq_t *es;
 	const char *qseq;
 	int32_t n_seg, n_llc, m_llc, n_a;
+	int64_t max_iter; // GWFA gives up after this many iterations; 0 for no cap
 	mg_llchain_t *llc;
 } bridge_aux_t;
 
@@ -619,7 +767,7 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 
 	gfa_edopt_init(&opt);
 	opt.traceback = 1, opt.max_chk = 1000, opt.bw_dyn = 1000, opt.max_lag = gdp_max_ed/2;
-	opt.i_term = 500000000LL, opt.drop_inf = gdp_drop;
+	opt.i_term = aux->max_iter, opt.drop_inf = gdp_drop;
 	z = gfa_ed_init(aux->km, &opt, aux->g, aux->es, qe - qs, &aux->qseq[qs], v0, end0);
 	gfa_ed_step(z, v1, end1, gdp_max_ed, &r);
 	gfa_ed_destroy(z);
@@ -783,7 +931,7 @@ static inline uint32_t gchain_hash(uint32_t hash, const mg_lchain_t *lc, int32_t
 // With n_threads > 1 the gaps between different segments are searched in parallel; the result does not depend on n_threads.
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
-							int32_t gdp_max_ed, int32_t gdp_drop, int32_t n_seg, const char *qseq, int n_threads)
+							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int32_t n_seg, const char *qseq, int n_threads)
 {
 	mg_gchains_t *gc;
 	int32_t i, j, k, st, kmer_size, par, n_task = 0, m_task = 0, ti = 0, nt = 0;
@@ -839,7 +987,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 			if (nt > n_task) nt = n_task;
 			KCALLOC(km, waux, nt);
 			for (i = 0; i < nt; ++i)
-				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq;
+				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter;
 			memset(&bp, 0, sizeof(bp));
 			bp.kmer_size = kmer_size, bp.gdp_max_ed = gdp_max_ed, bp.gdp_drop = gdp_drop, bp.lc = lc, bp.task = task, bp.aux = waux;
 			if (nt > 1) kt_for(nt, bridge_worker, &bp, n_task);
@@ -850,7 +998,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 
 	// core loop (Phase C when par)
 	memset(&aux, 0, sizeof(aux));
-	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq;
+	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter;
 	for (i = k = 0, st = 0, aux.n_a = 0; i < n_u; ++i) {
 		int32_t n_a0 = aux.n_a, n_llc0 = aux.n_llc, nui = (int32_t)u[i];
 		if (keep[i]) {

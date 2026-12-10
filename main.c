@@ -66,6 +66,17 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-end-max",  ko_required_argument, 345 },
 	{ "ggs-end-telo", ko_required_argument, 346 },
 	{ "gc-rescue",    ko_no_argument,       347 },
+	{ "no-frozen-idx", ko_no_argument,      341 },
+	{ "ggs-pieces",   ko_no_argument,       357 },
+	{ "ggs-piece-len", ko_required_argument, 348 },
+	{ "ggs-cut-win",  ko_required_argument, 349 },
+	{ "ggs-cut-gap",  ko_required_argument, 350 },
+	{ "ggs-cut-reach", ko_required_argument, 351 },
+	{ "ggs-cut-desert", ko_required_argument, 352 },
+	{ "ggs-cut-sv",   ko_required_argument, 353 },
+	{ "ggs-cut-seg",  ko_required_argument, 354 },
+	{ "ggs-skip",     ko_required_argument, 355 },
+	{ "gdp-max-iter", ko_required_argument, 356 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -189,6 +200,7 @@ int main(int argc, char *argv[])
 		else if (c == 330) opt.q_occ_frac = atof(o.arg);      // --q-occ-frac
 		else if (c == 331) opt.lc_threads = atoi(o.arg);      // --lc-threads
 		else if (c == 332) opt.gdp_drop = atoi(o.arg);        // --gdp-drop
+		else if (c == 356) opt.gdp_max_iter = mm_parse_num(o.arg); // --gdp-max-iter
 		else if (c == 333) opt.par_align = 1;                 // --par-align (the default)
 		else if (c == 340) opt.par_align = 0;                 // --no-par-align
 		else if (c == 334) { // --wfa-pen
@@ -212,6 +224,22 @@ int main(int argc, char *argv[])
 		else if (c == 345) gpt.ggs_tip_max = mm_parse_num(o.arg); // --ggs-end-max
 		else if (c == 346) gpt.ggs_tip_telo = mm_parse_num(o.arg); // --ggs-end-telo
 		else if (c == 347) opt.gc_rescue = 1;                // --gc-rescue
+		else if (c == 341) gpt.flag |= MG_G_NO_FROZEN;       // --no-frozen-idx
+		else if (c == 357) gpt.flag |= MG_G_PIECES;          // --ggs-pieces
+		else if (c == 348) gpt.ggs_piece_len = mm_parse_num(o.arg); // --ggs-piece-len
+		else if (c == 349) gpt.ggs_cut_win = mm_parse_num(o.arg); // --ggs-cut-win
+		else if (c == 350) gpt.ggs_cut_gap = mm_parse_num(o.arg); // --ggs-cut-gap
+		else if (c == 351) gpt.ggs_cut_reach = mm_parse_num(o.arg); // --ggs-cut-reach
+		else if (c == 352) gpt.ggs_cut_desert = mm_parse_num(o.arg); // --ggs-cut-desert
+		else if (c == 353) gpt.ggs_cut_sv_mult = atof(o.arg); // --ggs-cut-sv
+		else if (c == 354) gpt.ggs_cut_seg = mm_parse_num(o.arg); // --ggs-cut-seg
+		else if (c == 355) { // --ggs-skip
+			mg_skip_destroy((mg_skip_t*)ipt.skip);
+			if ((ipt.skip = mg_skip_read(o.arg)) == 0) {
+				fprintf(stderr, "[ERROR] failed to read the BED file '%s'\n", o.arg);
+				return 1;
+			}
+		}
 		else if (c == 401) mg_dbg_flag |= MG_DBG_NO_KALLOC;   // --no-kalloc
 		else if (c == 402) mg_dbg_flag |= MG_DBG_QNAME;       // --dbg-qname
 		else if (c == 403) mg_dbg_flag |= MG_DBG_LCHAIN;      // --dbg-lchain
@@ -270,6 +298,12 @@ int main(int argc, char *argv[])
 		return 1;
 	if (gpt.algo == MG_G_GGSIMPLE && !(opt.flag&MG_M_CIGAR))
 		fprintf(stderr, "[WARNING]\033[1;31m it is recommended to add -c for graph generation\033[0m\n");
+	if ((gpt.flag & MG_G_PIECES) && !(opt.flag&MG_M_CIGAR))
+		fprintf(stderr, "[WARNING]\033[1;31m --ggs-pieces only acts with -c\033[0m\n");
+	if (ipt.skip && gpt.algo == MG_G_NONE) {
+		fprintf(stderr, "[ERROR] --ggs-skip only applies to graph generation\n");
+		return 1;
+	}
 
 	if (argc == o.ind || fp_help == stdout) {
 		fprintf(fp_help, "Usage: minigraph [options] <target.gfa> <query.fa> [...]\n");
@@ -287,6 +321,8 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "                 threads for chaining, bridging and (unless --no-par-align) base-aligning one query sequence; 0 for auto [%d]\n", opt.lc_threads);
 		fprintf(fp_help, "    --gdp-drop INT\n");
 		fprintf(fp_help, "                 compact bridging wavefronts to those that can reach the target, every INT steps; 0 to only stop when none can [%d]\n", opt.gdp_drop);
+		fprintf(fp_help, "    --gdp-max-iter NUM\n");
+		fprintf(fp_help, "                 give up aligning a gap with GWFA after NUM iterations and bridge it by the shortest path; 0 for no cap [%ld]\n", (long)opt.gdp_max_iter);
 		fprintf(fp_help, "    --par-align  align the anchor gaps of one query in parallel; same output, more CPU [%s]\n", opt.par_align? "on" : "off");
 		fprintf(fp_help, "    --no-par-align\n");
 		fprintf(fp_help, "                 align the anchor gaps of a query serially; same output, least CPU and memory\n");
@@ -338,6 +374,31 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --ggs-end-telo NUM\n");
 		fprintf(fp_help, "                 end events: the query's outer NUM bp must be at least half TTAGGG repeats (CCCTAA\n");
 		fprintf(fp_help, "                 at its start); 0 to not check [%d]\n", gpt.ggs_tip_telo);
+		fprintf(fp_help, "    --no-frozen-idx\n");
+		fprintf(fp_help, "                 re-index the whole graph for every input file; by default, the connected components\n");
+		fprintf(fp_help, "                 (chromosomes) no input file has changed are indexed once.  Same output either way\n");
+		fprintf(fp_help, "    --ggs-pieces with -c, map each contig of at least 1.5x --ggs-piece-len as pieces, in parallel, cut\n");
+		fprintf(fp_help, "                 only where the contig is colinear with the reference (see --ggs-cut-win)\n");
+		fprintf(fp_help, "    --ggs-piece-len NUM\n");
+		fprintf(fp_help, "                 query pieces: target piece length [%d]\n", gpt.ggs_piece_len);
+		fprintf(fp_help, "    --ggs-cut-win NUM\n");
+		fprintf(fp_help, "                 query pieces: every graph-unique minimizer within NUM bp of a cut is on one reference\n");
+		fprintf(fp_help, "                 sequence and strand, in line with the cut to under -L bp [%d]\n", gpt.ggs_cut_win);
+		fprintf(fp_help, "    --ggs-cut-gap NUM\n");
+		fprintf(fp_help, "                 query pieces: and no more than NUM bp apart [%d]\n", gpt.ggs_cut_gap);
+		fprintf(fp_help, "    --ggs-cut-reach NUM\n");
+		fprintf(fp_help, "                 query pieces: look for SVs of the query up to NUM bp from a cut [%d]\n", gpt.ggs_cut_reach);
+		fprintf(fp_help, "    --ggs-cut-sv FLOAT\n");
+		fprintf(fp_help, "                 query pieces: an SV of size S (a jump of the diagonal between colinear blocks) must be\n");
+		fprintf(fp_help, "                 at least FLOAT*S + --ggs-cut-win bp from a cut [%g]\n", gpt.ggs_cut_sv_mult);
+		fprintf(fp_help, "    --ggs-cut-desert NUM\n");
+		fprintf(fp_help, "                 query pieces: and so must a stretch of over NUM bp without colinear blocks (a\n");
+		fprintf(fp_help, "                 centromere, satellite or segdup cluster), with S its length [%d]\n", gpt.ggs_cut_desert);
+		fprintf(fp_help, "    --ggs-cut-seg NUM\n");
+		fprintf(fp_help, "                 query pieces: a cut is at least NUM bp from the ends of its graph segment [%d]\n", gpt.ggs_cut_seg);
+		fprintf(fp_help, "    --ggs-skip FILE\n");
+		fprintf(fp_help, "                 leave the reference intervals in BED FILE, such as centromeric satellite arrays, out of\n");
+		fprintf(fp_help, "                 mapping: queries add no events inside them, nor are chained or aligned through them [none]\n");
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");
@@ -371,6 +432,7 @@ int main(int argc, char *argv[])
 	if ((gpt.algo != MG_G_NONE || (opt.flag & MG_M_CAL_COV)) && !(gpt.flag & MG_G_CALL))
 		gfa_print(g, stdout, 0);
 	gfa_destroy(g);
+	mg_skip_destroy((mg_skip_t*)ipt.skip);
 
 	if (fflush(stdout) == EOF) {
 		fprintf(stderr, "[ERROR] failed to write the results\n");
