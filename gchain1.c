@@ -711,6 +711,7 @@ typedef struct {
 	const gfa_edseq_t *es;
 	const char *qseq;
 	int32_t n_seg, n_llc, m_llc, n_a;
+	int64_t max_iter; // GWFA gives up after this many iterations; 0 for no cap
 	mg_llchain_t *llc;
 } bridge_aux_t;
 
@@ -766,7 +767,7 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 
 	gfa_edopt_init(&opt);
 	opt.traceback = 1, opt.max_chk = 1000, opt.bw_dyn = 1000, opt.max_lag = gdp_max_ed/2;
-	opt.i_term = 500000000LL, opt.drop_inf = gdp_drop;
+	opt.i_term = aux->max_iter, opt.drop_inf = gdp_drop;
 	z = gfa_ed_init(aux->km, &opt, aux->g, aux->es, qe - qs, &aux->qseq[qs], v0, end0);
 	gfa_ed_step(z, v1, end1, gdp_max_ed, &r);
 	gfa_ed_destroy(z);
@@ -930,7 +931,7 @@ static inline uint32_t gchain_hash(uint32_t hash, const mg_lchain_t *lc, int32_t
 // With n_threads > 1 the gaps between different segments are searched in parallel; the result does not depend on n_threads.
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
-							int32_t gdp_max_ed, int32_t gdp_drop, int32_t n_seg, const char *qseq, int n_threads)
+							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int32_t n_seg, const char *qseq, int n_threads)
 {
 	mg_gchains_t *gc;
 	int32_t i, j, k, st, kmer_size, par, n_task = 0, m_task = 0, ti = 0, nt = 0;
@@ -986,7 +987,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 			if (nt > n_task) nt = n_task;
 			KCALLOC(km, waux, nt);
 			for (i = 0; i < nt; ++i)
-				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq;
+				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter;
 			memset(&bp, 0, sizeof(bp));
 			bp.kmer_size = kmer_size, bp.gdp_max_ed = gdp_max_ed, bp.gdp_drop = gdp_drop, bp.lc = lc, bp.task = task, bp.aux = waux;
 			if (nt > 1) kt_for(nt, bridge_worker, &bp, n_task);
@@ -997,7 +998,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 
 	// core loop (Phase C when par)
 	memset(&aux, 0, sizeof(aux));
-	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq;
+	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter;
 	for (i = k = 0, st = 0, aux.n_a = 0; i < n_u; ++i) {
 		int32_t n_a0 = aux.n_a, n_llc0 = aux.n_llc, nui = (int32_t)u[i];
 		if (keep[i]) {

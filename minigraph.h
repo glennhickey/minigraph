@@ -76,6 +76,7 @@ typedef struct {
 	int min_lc_cnt, min_lc_score;
 	int min_gc_cnt, min_gc_score;
 	int gdp_max_ed, gdp_drop, par_align, lc_max_trim, lc_max_occ;
+	int64_t gdp_max_iter; // bridging: GWFA gives up on a gap after this many iterations (then shortest-k bridges it); 0 for no cap
 	float mask_level;
 	int gc_max_del;      // graph chaining: allow a link between chains that touch or overlap on the query up to this length difference; <= bw_long has no effect
 	float gc_del_cap;    // graph chaining: cap the linear gap cost of such a link; negative to disable
