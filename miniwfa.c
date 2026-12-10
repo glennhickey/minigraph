@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include "miniwfa.h"
 #include "kalloc.h"
+#include "kthread.h"
 
 /*
  * Default setting
@@ -1020,6 +1021,117 @@ static void wf_chain_core(void *km, void *km_wfa, const mwf_opt_t *opt, int32_t 
 	r->cigar = (uint32_t*)krelocate(km, r->cigar, r->n_cigar * sizeof(*r->cigar));
 }
 
+/*
+ * wf_chain_core() with threads: the gaps that need an alignment are aligned in parallel, the biggest first, each in
+ * an arena of its own, and the CIGAR is then put together in the order of the gaps, as wf_chain_core() does. Each
+ * gap's alignment depends only on the gap, so the result is the same.
+ */
+typedef struct {
+	int32_t x0, x1, y0, y1;
+	int32_t s, n_cigar, di; // di: the gap is closed as a deletion and an insertion (low k-mer similarity)
+	uint32_t *cigar;        // malloc'ed
+} wf_gap_t;
+
+typedef struct {
+	const mwf_opt_t *opt;
+	const char *ts, *qs;
+	wf_gap_t *gap;
+	const uint64_t *ord; // size<<32 | gap, in ascending order
+	int32_t n;
+} wf_gap_par_t;
+
+static void wf_gap_worker(void *data, long k, int tid)
+{
+	wf_gap_par_t *p = (wf_gap_par_t*)data;
+	const mwf_opt_t *opt = p->opt;
+	wf_gap_t *g = &p->gap[(uint32_t)p->ord[p->n - 1 - k]];
+	int32_t x0 = g->x0, x1 = g->x1, y0 = g->y0, y1 = g->y1;
+	void *km = km_init2(0, 0);
+	if (x1 - x0 >= 10000 && y1 - y0 >= 10000 && mwf_ksim(km, x1 - x0, &p->ts[x0], y1 - y0, &p->qs[y0], opt->kmer) < 0.02) {
+		g->di = 1;
+	} else {
+		mwf_rst_t q;
+		q.s = -1;
+		if (opt->step > 0 && opt->sub_iter > 0) { // as in wf_chain_core()
+			mwf_opt_t opt1 = *opt;
+			opt1.step = 0, opt1.max_iter = opt->sub_iter;
+			mwf_wfa_exact(km, &opt1, x1 - x0, &p->ts[x0], y1 - y0, &p->qs[y0], &q);
+		}
+		if (q.s < 0) mwf_wfa_exact(km, opt, x1 - x0, &p->ts[x0], y1 - y0, &p->qs[y0], &q);
+		g->s = q.s, g->n_cigar = q.n_cigar;
+		if (q.n_cigar > 0) {
+			g->cigar = (uint32_t*)malloc(q.n_cigar * 4);
+			memcpy(g->cigar, q.cigar, q.n_cigar * 4);
+		}
+	}
+	km_destroy(km);
+}
+
+static void wf_chain_core_par(void *km, void *km_wfa, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, int32_t n_a, const uint64_t *a, mwf_rst_t *r, int n_threads)
+{
+	int32_t i, x0, y0, n_gap = 0, k;
+	wf_cigar_t c = {0,0,0};
+	wf_gap_t *gap;
+	uint64_t *ord;
+	wf_gap_par_t p;
+
+	gap = Kcalloc(km_wfa, wf_gap_t, n_a + 1);
+	for (i = 0, x0 = y0 = 0; i <= n_a; ++i) { // the gaps that wf_chain_core() aligns, in its order
+		int32_t x1, y1;
+		if (i == n_a) x1 = tl, y1 = ql;
+		else x1 = (int32_t)(a[i]>>32) + 1, y1 = (int32_t)a[i] + 1;
+		if (!(i < n_a && x1 - x0 == y1 - y0 && x1 - x0 <= opt->kmer) && x0 < x1 && y0 < y1) {
+			wf_gap_t *g = &gap[n_gap++];
+			g->x0 = x0, g->x1 = x1, g->y0 = y0, g->y1 = y1;
+		}
+		x0 = x1, y0 = y1;
+	}
+	ord = Kmalloc(km_wfa, uint64_t, n_gap);
+	for (k = 0; k < n_gap; ++k)
+		ord[k] = (uint64_t)((gap[k].x1 - gap[k].x0) + (gap[k].y1 - gap[k].y0)) << 32 | k;
+	radix_sort_gfa64(ord, ord + n_gap);
+	p.opt = opt, p.ts = ts, p.qs = qs, p.gap = gap, p.ord = ord, p.n = n_gap;
+	kt_for(n_threads, wf_gap_worker, &p, n_gap);
+	kfree(km_wfa, ord);
+
+	r->s = 0;
+	for (i = 0, x0 = y0 = 0, k = 0; i <= n_a; ++i) { // the loop of wf_chain_core(), with the gaps aligned already
+		int32_t x1, y1;
+		if (i == n_a) x1 = tl, y1 = ql;
+		else x1 = (int32_t)(a[i]>>32) + 1, y1 = (int32_t)a[i] + 1;
+		if (i < n_a && x1 - x0 == y1 - y0 && x1 - x0 <= opt->kmer) {
+			if (opt->flag&MWF_F_CIGAR)
+				wf_cigar_push1(km, &c, 7, x1 - x0);
+		} else if (x0 < x1 && y0 < y1) {
+			wf_gap_t *g = &gap[k++];
+			assert(g->x0 == x0 && g->y0 == y0);
+			if (g->di) {
+				if (opt->flag&MWF_F_CIGAR) {
+					wf_cigar_push1(km, &c, 2, x1 - x0);
+					wf_cigar_push1(km, &c, 1, y1 - y0);
+				}
+				r->s += opt->o2 * 2 + opt->e2 * ((x1 - x0) + (y1 - y0));
+			} else {
+				if (opt->flag&MWF_F_CIGAR)
+					wf_cigar_push(km, &c, g->n_cigar, g->cigar);
+				r->s += g->s;
+				free(g->cigar);
+			}
+		} else if (x0 < x1) {
+			wf_cigar_push1(km, &c, 2, x1 - x0);
+			r->s += opt->o2 + (x1 - x0) * opt->e2 < opt->o1 + (x1 - x0) * opt->e1? opt->o2 + (x1 - x0) * opt->e2 : opt->o1 + (x1 - x0) * opt->e1;
+		} else if (y0 < y1) {
+			wf_cigar_push1(km, &c, 1, y1 - y0);
+			r->s += opt->o2 + (y1 - y0) * opt->e2 < opt->o1 + (y1 - y0) * opt->e1? opt->o2 + (y1 - y0) * opt->e2 : opt->o1 + (y1 - y0) * opt->e1;
+		}
+		x0 = x1, y0 = y1;
+	}
+	assert(k == n_gap);
+	kfree(km_wfa, gap);
+	r->n_cigar = c.n, r->cigar = c.cigar;
+	r->cigar = (uint32_t*)krelocate(km, r->cigar, r->n_cigar * sizeof(*r->cigar));
+}
+
 void mwf_wfa_chain(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r)
 {
 	int32_t n_a;
@@ -1041,6 +1153,11 @@ static inline int64_t wf_gap_pen(const mwf_opt_t *opt, int32_t len)
 
 void mwf_wfa_auto(void *km, const mwf_opt_t *opt0, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r)
 {
+	mwf_wfa_auto_par(km, opt0, tl, ts, ql, qs, r, 1);
+}
+
+void mwf_wfa_auto_par(void *km, const mwf_opt_t *opt0, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r, int n_threads)
+{
 	mwf_opt_t opt = *opt0;
 	int32_t n_a = -1;
 	uint64_t *a = 0;
@@ -1056,7 +1173,8 @@ void mwf_wfa_auto(void *km, const mwf_opt_t *opt0, int32_t tl, const char *ts, i
 		if (n_a < 0) n_a = wf_chain_anchors(km_wfa, &opt, tl, ts, ql, qs, &a);
 		if (opt.flag & MWF_F_CIGAR) opt.step = 5000;
 		opt.max_iter = -1;
-		wf_chain_core(km, km_wfa, &opt, tl, ts, ql, qs, n_a, a, r);
+		if (n_threads > 1 && n_a > 0) wf_chain_core_par(km, km_wfa, &opt, tl, ts, ql, qs, n_a, a, r, n_threads);
+		else wf_chain_core(km, km_wfa, &opt, tl, ts, ql, qs, n_a, a, r);
 	}
 	if (km_wfa == 0) kfree(km_wfa, a);
 	km_destroy(km_wfa);

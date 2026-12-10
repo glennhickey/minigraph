@@ -4,6 +4,7 @@
 #include "kalloc.h"
 #include "kthread.h"
 #include "miniwfa.h"
+#include "sys.h"
 
 /******************
  * Generate cigar *
@@ -126,9 +127,9 @@ static void cigar_save(mg_gchains_t *gt, mg_gchain_t *gc, int32_t off_a0, const 
  * So split the loop in three. Phase A (serial) walks the anchors exactly as
  * the core loop does and lists only the gaps that reach the alignment branch,
  * recording the two llchains and the two lengths. Phase B aligns them with
- * kt_for(), each thread rebuilding its own target sequence in a private buffer
- * and aligning in a private malloc-backed arena, and keeps a copy of the
- * CIGAR. Phase C is the original loop, except that the alignment branch
+ * kt_for(), the biggest first, each thread rebuilding its own target sequence
+ * in a private buffer and aligning in a private malloc-backed arena, and keeps
+ * a copy of the CIGAR. Phase C is the original loop, except that the alignment branch
  * replays the recorded CIGAR through the same append_cigar() call instead of
  * aligning, and the target sequence is only measured, not built. The pieces
  * are appended in the same order by the same code, so the stored CIGAR is
@@ -162,6 +163,9 @@ typedef struct {
 	const mg_mapopt_t *mo;
 	const char *qseq, *qname;
 	cigar_task_t *task;
+	const uint64_t *ord; // (l_seq+qlen)<<32 | task, in ascending order: the biggest gaps are aligned first
+	int32_t n_task;
+	int nt_gap;          // threads for the gaps inside one alignment (mwf_wfa_auto_par()); only under kt_for_pool()
 	cigar_worker_t *w;   // one per thread
 } cigar_par_t;
 
@@ -176,7 +180,7 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 {
 	cigar_par_t *cp = (cigar_par_t*)data;
 	cigar_worker_t *w = &cp->w[tid];
-	cigar_task_t *t = &cp->task[k];
+	cigar_task_t *t = &cp->task[(uint32_t)cp->ord[cp->n_task - 1 - k]];
 	const mg128_t *q = &cp->gt->a[t->off_a0 + t->j0];
 	const char *qs = &cp->qseq[(int32_t)q->y + 1];
 	mwf_opt_t opt;
@@ -191,7 +195,9 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 	l_seq = cigar_tseq(0, cp->g, cp->es, cp->gt, t->l0, t->l, (int32_t)q->x, (int32_t)cp->gt->a[t->off_a0 + t->j].x, &w->seq, &w->m_seq);
 	assert(l_seq == t->l_seq);
 	cigar_wfa_opt(cp->mo, &opt);
-	mwf_wfa_auto(w->km_wfa, &opt, l_seq, w->seq, t->qlen, qs, &rst);
+	double rt = (mg_dbg_flag&MG_DBG_MINIWFA)? realtime() : 0.0;
+	mwf_wfa_auto_par(w->km_wfa, &opt, l_seq, w->seq, t->qlen, qs, &rst, cp->nt_gap);
+	if (mg_dbg_flag&MG_DBG_MINIWFA) rt = realtime() - rt;
 	t->n_cigar = rst.n_cigar;
 	if (rst.n_cigar > 0) { // keep the CIGAR for Phase C
 		KMALLOC(w->km_out, t->cigar, rst.n_cigar);
@@ -199,7 +205,7 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 	}
 	kfree(w->km_wfa, rst.cigar);
 	if ((mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000)
-		fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, rst.s);
+		fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\t%.3f\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, rst.s, rt); // and the wall time
 	if ((mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000) {
 		char *str;
 		int32_t n;
@@ -223,6 +229,7 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 	void *km2 = 0;
 	cigar_task_t *task = 0;
 	cigar_worker_t *w = 0;
+	uint64_t *ord = 0;
 	mg64_v cigar = {0,0,0};
 
 	par = (n_threads > 1);
@@ -260,6 +267,12 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 			KCALLOC(km, w, nt);
 			memset(&cp, 0, sizeof(cp));
 			cp.g = g, cp.es = es, cp.gt = gt, cp.mo = mo, cp.qseq = qseq, cp.qname = qname, cp.task = task, cp.w = w;
+			KMALLOC(km, ord, n_task);
+			for (i = 0; i < n_task; ++i)
+				ord[i] = (uint64_t)(task[i].l_seq + task[i].qlen) << 32 | i;
+			radix_sort_gfa64(ord, ord + n_task);
+			cp.ord = ord, cp.n_task = n_task;
+			cp.nt_gap = kt_for_in_pool()? n_threads : 1; // elsewhere, a kt_for() inside a kt_for() would start new threads
 			if (nt > 1) kt_for(nt, cigar_worker, &cp, n_task);
 			else for (i = 0; i < n_task; ++i) cigar_worker(&cp, i, 0);
 		}
@@ -330,6 +343,7 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 	}
 	kfree(km, w);
 	kfree(km, task);
+	kfree(km, ord);
 	kfree(km, seq);
 	kfree(km, cigar.a);
 }
