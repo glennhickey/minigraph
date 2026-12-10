@@ -102,7 +102,7 @@ static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, in
 		s.buf[i] = mg_tbuf_init();
 		mg_tbuf_set_par(s.buf[i], n_threads, &s.rem_len);
 	}
-	kt_for(n_threads, worker_for, &s, r->n_seq);
+	kt_for_pool(n_threads, worker_for, &s, r->n_seq); // idle threads help the sequences still being mapped
 	free(s.ord); free(s.off);
 	if (mg_dbg_flag & MG_DBG_QNAME)
 		fprintf(stderr, "QW\t%d\t%.3f\t%.3f\t%d\n", r->n_seq, realtime() - rt0, cputime() - cpu0, n_threads);
