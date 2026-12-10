@@ -152,13 +152,13 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 			pr.seq = mg_qpiece_split(gi, go, r->n_seq, r->seq, n_threads, &pr.n_seq, &pc); // views into r->seq[]
 			KCALLOC(0, pr.gcs, pr.n_seq);
 			ggen_map(gi, &opt, &pr, n_threads);
-			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc);
+			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc, gi->sm);
 			for (j = 0; j < pr.n_seq; ++j) mg_gchain_free(pr.gcs[j]);
 			free(pr.gcs); free(pr.seq); free(pc);
 		} else {
 			ggen_map(gi, &opt, r, n_threads);
 			if (opt0->flag & MG_M_CIGAR)
-				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0);
+				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0, gi->sm);
 			else
 				mg_ggsimple(0, go, g, r->n_seq, r->seq, r->gcs);
 		}

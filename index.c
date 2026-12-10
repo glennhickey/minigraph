@@ -167,8 +167,8 @@ void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, i
  * skipping the core of an array but not its flanks gave the query's whole array anchors to the flanks.)
  * A hit on a reference (rank-0) segment is left out if the minimizer ends inside an interval.  A
  * non-reference segment is left out if the non-reference segments it is linked to through non-reference
- * segments only attach to reference segments wholly inside intervals: the alleles of a bubble within an
- * array, but not those of one reaching past its ends.  An interval's name is a reference sequence's stable
+ * segments only attach to the reference at bases inside intervals: the alleles of a bubble within an array,
+ * but not those of one reaching past its ends.  An interval's name is a reference sequence's stable
  * name, or its last field after '#' or '|' (chr1 for CHM13#0#chr1).
  */
 
@@ -295,7 +295,9 @@ mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk)
 	}
 
 	// non-reference segments, by the groups linked through non-reference segments: bit 1 of att[] if a group
-	// attaches to a reference segment, bit 2 if to one not wholly inside an interval
+	// attaches to the reference, bit 2 if at a position outside every interval. A link attaches at the base of
+	// the reference segment next to it, so an allele inside an array is left out even if a segment it attaches to
+	// reaches past the array's end.
 	KMALLOC(0, par, g->n_seg);
 	KCALLOC(0, att, g->n_seg);
 	for (i = 0; i < (int32_t)g->n_seg; ++i) par[i] = i;
@@ -306,10 +308,18 @@ mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk)
 		if (x != y) par[x < y? y : x] = x < y? x : y;
 	}
 	for (t = 0; t < (int64_t)g->n_arc; ++t) {
-		int32_t x = gfa_arc_head(g->arc[t])>>1, y = gfa_arc_tail(g->arc[t])>>1;
+		uint32_t v = gfa_arc_head(g->arc[t]), w = gfa_arc_tail(g->arc[t]);
+		int32_t x = v>>1, y = w>>1, pos, in = 0;
+		const gfa_seg_t *s;
 		if (g->arc[t].del || (g->seg[x].rank == 0) == (g->seg[y].rank == 0)) continue;
-		if (g->seg[x].rank == 0) j = x, x = y, y = j; // x the non-reference segment, y the reference one
-		att[uf_find(par, x)] |= sm->mark[y] == 1? 1 : 3;
+		if (g->seg[x].rank == 0) s = &g->seg[x], pos = (v&1)? s->soff : s->soff + s->len - 1, x = y; // leaves the reference at v's end
+		else s = &g->seg[y], pos = (w&1)? s->soff + s->len - 1 : s->soff; // enters the reference at w's start
+		if (s->snid >= 0 && sm->n_iv[s->snid] > 0) {
+			const uint64_t *a = sm->iv[s->snid];
+			int32_t k = mg_skipm_first(a, sm->n_iv[s->snid], pos);
+			in = k < sm->n_iv[s->snid] && (int32_t)(a[k]>>32) <= pos;
+		}
+		att[uf_find(par, x)] |= in? 1 : 3; // x is now the non-reference segment
 	}
 	for (i = 0; i < (int32_t)g->n_seg; ++i)
 		if (g->seg[i].rank != 0 && att[uf_find(par, i)] == 1)
