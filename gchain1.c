@@ -400,34 +400,37 @@ static int32_t gc_collect(void *km, const gc_param_t *gp, int32_t i, const int64
 }
 
 /*****************************************************************************
- * The searches of the graph chaining DP in parallel
+ * The searches of the graph chaining DP, ahead of it on other threads
  *
  * Nearly all the time of mg_gchain1_dp() is in mg_shortest_k(), which finds
  * the paths from lchain i back to its candidate predecessors; it depends on
  * the DP only through the candidate list, which gc_collect() cuts short using
- * the predecessors p[] of earlier lchains. For a block of lchains [i0,i1),
- * the searches run in parallel ahead of the DP on the lists collected with
- * p[j] for j < i0 only, which hold the DP's lists as prefixes, and record
- * what they visit (mg_shortest_k_rec()). The DP then runs unchanged, except
- * that for each lchain it replays the recorded search for its own list
- * (mg_shortest_k_replay()) instead of searching, if that list is a prefix of
- * the searched one, as it always should be. The results, and so the chains,
- * are the same whatever the number of threads.
+ * the predecessors p[] of earlier lchains. With threads, the DP is one item of
+ * a kt_for() whose other items search for lchains 0, 1, ... ahead of it. The
+ * thread with lchain i waits until the DP is no more than "ahead" lchains
+ * behind, collects the list with p[j] for the j < prog the DP has finished,
+ * which holds the DP's list as a prefix, and records what the search visits
+ * (mg_shortest_k_rec()). The DP runs unchanged, except that at lchain i it
+ * waits for the search if a thread has taken it, and replays it for its own
+ * list (mg_shortest_k_replay()) if that list is a prefix of the searched one,
+ * as it always should be; otherwise, or if no thread has taken lchain i, it
+ * searches by itself. So the DP goes at its own speed when no thread is free
+ * to help, and the results, and so the chains, are the same whatever the
+ * number of threads.
  *****************************************************************************/
 
 #ifndef MG_GC1_PAR_MIN
 #define MG_GC1_PAR_MIN   256 // don't thread the graph chaining of fewer lchains than this
 #endif
-#ifndef MG_GC1_PAR_BLOCK
-#define MG_GC1_PAR_BLOCK 8   // lchains per thread in a block
+#ifndef MG_GC1_AHEAD_T
+#define MG_GC1_AHEAD_T   2   // the searches go up to this many lchains per thread ahead of the DP
 #endif
 
 typedef struct {
 	int32_t n_dst, n_ev, fail;
 	int64_t cpu_ns;     // --dbg-qname: the CPU time of the search
-	mg_path_dst_t *dst; // the candidates collected with p[j] for j < i0
-	mg_sk_event_t *ev;  // what the search for them recorded
-	void *km;           // the arena of dst and ev
+	mg_path_dst_t *dst; // the candidates collected with p[j] for j < prog; malloc'ed
+	mg_sk_event_t *ev;  // what the search for them recorded; malloc'ed
 } gc_spec_t;
 
 typedef struct {
@@ -437,51 +440,33 @@ typedef struct {
 	int32_t m_dst;
 } gc_worker_t;
 
+enum { GC_FREE = 0, GC_HELPER, GC_SPEC, GC_DP }; // lchain i: not taken; being searched by a thread; searched; taken by the DP
+
+struct gc_dp_s;
+
 typedef struct {
 	const gc_param_t *gp;
 	const int64_t *p;
-	int32_t i0;
-	gc_spec_t *spec;
-	gc_worker_t *w;
-} gc_par_t;
+	volatile int32_t prog;   // the DP has finished lchains [0,prog): their p[] is final
+	volatile int32_t *state; // GC_* of each lchain
+	gc_spec_t *spec;         // the search ahead of the DP of each lchain
+	gc_worker_t *w;          // per tid
+	int32_t ahead;
+	struct gc_dp_s *dp;
+} gc_pipe_t;
 
-static void gc_spec_worker(void *data, long k, int tid) // kt_for() callback: lchain i0+k
-{
-	gc_par_t *s = (gc_par_t*)data;
-	const gc_param_t *gp = s->gp;
-	gc_worker_t *w = &s->w[tid];
-	gc_spec_t *sp = &s->spec[k];
-	int32_t i = s->i0 + k, j;
-	const mg_lchain_t *li = &gp->lc[gp->a[i].i];
-	mg_sk_rec_t rec;
-	if (w->km == 0) {
-		w->km = km_init(); // malloc-backed; the caller's arena is not thread-safe
-		KMALLOC(w->km, w->t, gp->n_ext);
-		for (j = 0; j < gp->n_ext; ++j) w->t[j] = -1;
-	}
-	memset(sp, 0, sizeof(gc_spec_t));
-	sp->km = w->km;
-	sp->n_dst = gc_collect(w->km, gp, i, s->p, s->i0, w->t, &w->dst, &w->m_dst);
-	if (sp->n_dst == 0) return;
-	KMALLOC(w->km, sp->dst, sp->n_dst);
-	memcpy(sp->dst, w->dst, sp->n_dst * sizeof(mg_path_dst_t));
-	memset(&rec, 0, sizeof(rec));
-	rec.km = w->km;
-	if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns = -kt_thread_cpu_ns();
-	mg_shortest_k_rec(w->km, gp->g, li->v^1, sp->n_dst, sp->dst, gp->max_dist_g + (gp->g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, &rec);
-	if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns += kt_thread_cpu_ns();
-	sp->n_ev = rec.n, sp->ev = rec.a, sp->fail = rec.fail;
-}
-
-static void gc_spec_free(int32_t n, gc_spec_t *spec)
-{
-	int32_t k;
-	for (k = 0; k < n; ++k) {
-		kfree(spec[k].km, spec[k].dst);
-		kfree(spec[k].km, spec[k].ev);
-		spec[k].dst = 0, spec[k].ev = 0;
-	}
-}
+typedef struct gc_dp_s { // the core loop of mg_gchain1_dp()
+	void *km;
+	const gc_param_t *gp;
+	int32_t ref_bonus, max_del;
+	float chn_pen_gap, del_cap;
+	int32_t *f, *v, *t;
+	int64_t *p;
+	int32_t *dist_pre, *inner_pre; // copied to lc[] after the loop: threads read lc[] in the meantime, and inner_pre shares a word with cnt
+	uint32_t *hash_pre;
+	gc_pipe_t *pp;           // 0 without threads
+	mg_gc1_stat_t *st;
+} gc_dp_t;
 
 // whether dst[0..n) are sp->dst[0..n): the same candidates, so that the recorded search applies to them
 static int gc_spec_match(int32_t n, const mg_path_dst_t *dst, const gc_spec_t *sp)
@@ -495,22 +480,136 @@ static int gc_spec_match(int32_t n, const mg_path_dst_t *dst, const gc_spec_t *s
 	return 1;
 }
 
+static void gc_dp_run(gc_dp_t *d)
+{
+	const gc_param_t *gp = d->gp;
+	const gfa_t *g = gp->g;
+	const gc_frag_t *a = gp->a;
+	const mg_lchain_t *lc = gp->lc;
+	const mg128_t *an = gp->an;
+	gc_pipe_t *pp = d->pp;
+	mg_gc1_stat_t *st = d->st;
+	int32_t i, j, k, n_dst, m_dst = 0;
+	mg_path_dst_t *dst = 0;
+	for (i = 0; i < gp->n_ext; ++i) {
+		const gc_frag_t *ai = &a[i];
+		const mg_lchain_t *li = &lc[ai->i];
+		gc_spec_t *sp = 0;
+		n_dst = gc_collect(d->km, gp, i, d->p, i, d->t, &dst, &m_dst); // collect end points potentially reachable from _i_
+		if (pp && !(pp->state[i] == GC_FREE && __sync_bool_compare_and_swap(&pp->state[i], GC_FREE, GC_DP))) { // a thread has taken lchain i
+			int n_wait = 0;
+			double rt = st? realtime() : 0.0;
+			while (__atomic_load_n(&pp->state[i], __ATOMIC_ACQUIRE) != GC_SPEC)
+				kt_pause(&n_wait);
+			sp = &pp->spec[i];
+			if (st) st->t_spec += realtime() - rt, ++st->n_spec, st->cpu_spec += sp->cpu_ns * 1e-9, st->dst_spec += sp->n_dst, st->dst_dp += n_dst;
+		}
+		{ // confirm reach-ability
+			// test reach-ability without sequences
+			if (sp && gc_spec_match(n_dst, dst, sp)) {
+				mg_shortest_k_replay(d->km, n_dst, dst, MG_MAX_SHORT_K, sp->n_ev, sp->ev);
+			} else {
+				int64_t cpu = st? kt_thread_cpu_ns() : 0;
+				mg_shortest_k(d->km, g, li->v^1, n_dst, dst, gp->max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
+				if (st) st->cpu_serial += (kt_thread_cpu_ns() - cpu) * 1e-9, ++st->n_serial, st->n_miss += (sp != 0);
+			}
+			if (sp) free(sp->dst), free(sp->ev), sp->dst = 0, sp->ev = 0;
+			// remove unreachable destinations
+			for (j = k = 0; j < n_dst; ++j) {
+				mg_path_dst_t *dj = &dst[j];
+				int32_t sc;
+				if (dj->n_path == 0) continue; // not reachable
+				sc = cal_sc(dj, li, lc, an, a, d->f, gp->bw, d->ref_bonus, d->chn_pen_gap, d->max_del, d->del_cap);
+				if (sc == INT32_MIN) continue; // out of band
+				if (sc + li->score < 0) continue; // negative score and too low
+				dst[k++] = dst[j];
+			}
+			n_dst = k;
+		}
+		{ // DP
+			int32_t max_f = li->score, max_j = -1, max_d = -1, max_inner = 0;
+			uint32_t max_hash = 0;
+			for (j = 0; j < n_dst; ++j) {
+				mg_path_dst_t *dj = &dst[j];
+				int32_t sc;
+				sc = cal_sc(dj, li, lc, an, a, d->f, gp->bw, d->ref_bonus, d->chn_pen_gap, d->max_del, d->del_cap);
+				if (sc == INT32_MIN) continue;
+				if (mg_dbg_flag & MG_DBG_GC1) {
+					const mg_lchain_t *lj = &lc[a[dj->meta].i];
+					fprintf(stderr, "  [dst:%d] dst=%c%s[%d], n_path=%d, target=%d, opt_dist=%d, score=%d, q_intv=[%d,%d), g_intv=[%d,%d)\n", dj->meta, "><"[dj->v&1], g->seg[dj->v>>1].name, dj->v, dj->n_path, dj->target_dist - g->seg[li->v>>1].len, dj->dist - g->seg[li->v>>1].len, sc, lj->qs, lj->qe, lj->rs, lj->re);
+				}
+				if (sc > max_f) max_f = sc, max_j = dj->meta, max_d = dj->dist, max_hash = dj->hash, max_inner = dj->inner;
+			}
+			d->f[i] = max_f, d->p[i] = max_j;
+			d->dist_pre[i] = max_d;
+			d->hash_pre[i] = max_hash;
+			d->inner_pre[i] = max_inner;
+			d->v[i] = max_j >= 0 && d->v[max_j] > max_f? d->v[max_j] : max_f;
+			if (mg_dbg_flag & MG_DBG_GC1) fprintf(stderr, " [opt:%d] opt=%d, max_f=%d\n", ai->i, max_j, max_f);
+		}
+		if (pp) __atomic_store_n(&pp->prog, i + 1, __ATOMIC_RELEASE); // p[i] is final
+	}
+	kfree(d->km, dst);
+}
+
+static void gc_pipe_worker(void *data, long k, int tid) // kt_for() callback: item 0 is the DP; item k > 0, the search for lchain k-1
+{
+	gc_pipe_t *pp = (gc_pipe_t*)data;
+	const gc_param_t *gp = pp->gp;
+	gc_worker_t *w = &pp->w[tid];
+	gc_spec_t *sp;
+	int32_t i = k - 1, j, prog, n_dst, n_wait = 0;
+	if (k == 0) {
+		gc_dp_run(pp->dp);
+		return;
+	}
+	while (__atomic_load_n(&pp->prog, __ATOMIC_ACQUIRE) < i - pp->ahead) { // further ahead, the list would be longer than the DP's by more
+		if (pp->state[i] != GC_FREE) return;
+		kt_pause(&n_wait);
+	}
+	if (pp->state[i] != GC_FREE || !__sync_bool_compare_and_swap(&pp->state[i], GC_FREE, GC_HELPER)) return; // the DP has taken it
+	prog = __atomic_load_n(&pp->prog, __ATOMIC_ACQUIRE); // <= i, as the DP has not taken lchain i
+	if (w->km == 0) {
+		w->km = km_init(); // malloc-backed; the caller's arena is not thread-safe
+		KMALLOC(w->km, w->t, gp->n_ext);
+		for (j = 0; j < gp->n_ext; ++j) w->t[j] = -1;
+	}
+	sp = &pp->spec[i];
+	memset(sp, 0, sizeof(gc_spec_t));
+	n_dst = gc_collect(w->km, gp, i, pp->p, prog, w->t, &w->dst, &w->m_dst);
+	if (n_dst > 0) {
+		const mg_lchain_t *li = &gp->lc[gp->a[i].i];
+		mg_sk_rec_t rec;
+		sp->n_dst = n_dst;
+		sp->dst = (mg_path_dst_t*)malloc(n_dst * sizeof(mg_path_dst_t));
+		memcpy(sp->dst, w->dst, n_dst * sizeof(mg_path_dst_t));
+		memset(&rec, 0, sizeof(rec));
+		rec.km = w->km;
+		if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns = -kt_thread_cpu_ns();
+		mg_shortest_k_rec(w->km, gp->g, li->v^1, n_dst, sp->dst, gp->max_dist_g + (gp->g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, &rec);
+		if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns += kt_thread_cpu_ns();
+		sp->n_ev = rec.n, sp->fail = rec.fail;
+		if (rec.n > 0) {
+			sp->ev = (mg_sk_event_t*)malloc(rec.n * sizeof(mg_sk_event_t));
+			memcpy(sp->ev, rec.a, rec.n * sizeof(mg_sk_event_t));
+		}
+		kfree(w->km, rec.a);
+	}
+	__atomic_store_n(&pp->state[i], GC_SPEC, __ATOMIC_RELEASE);
+}
+
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
 					  const mg_gc_rescue_t *rescue, int n_threads)
 {
-	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_, nt = 0, i0 = 0, i1 = 0, n_spec = 0;
+	int32_t i, j, k, n_ext, n_u, n_v, n_lc = *n_lc_, nt = 0;
 	int32_t *f, *v, *t;
 	int64_t *p;
 	uint64_t *u;
-	mg_path_dst_t *dst;
 	gc_frag_t *a;
 	mg_lchain_t *swap;
-	char *qs;
 	gc_param_t gp;
-	gc_par_t par;
-	gc_spec_t *spec = 0;
-	gc_worker_t *wk = 0;
+	gc_dp_t dp;
 	mg_gc1_stat_t *st = (mg_dbg_flag & MG_DBG_QNAME)? &mg_gc1_stat : 0;
 	int32_t max_dist_g_del = max_dist_g > max_del? max_dist_g : max_del; // candidate limits, widened for long deletions; cal_sc() still caps the length difference at bw unless the chains touch on the query, but not the graph distance
 	int32_t bw_del = bw > max_del? bw : max_del;
@@ -551,88 +650,34 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 	gp.g = g, gp.lc = lc, gp.a = a, gp.an = an, gp.qlen = qlen, gp.n_ext = n_ext;
 	gp.max_dist_g = max_dist_g, gp.max_dist_q = max_dist_q, gp.bw = bw, gp.max_skip = max_skip;
 	gp.max_dist_g_del = max_dist_g_del, gp.bw_del = bw_del, gp.mask_level = mask_level;
-	if (n_threads > 1 && n_ext >= MG_GC1_PAR_MIN) {
+	memset(&dp, 0, sizeof(dp));
+	dp.km = km, dp.gp = &gp, dp.ref_bonus = ref_bonus, dp.max_del = max_del, dp.chn_pen_gap = chn_pen_gap, dp.del_cap = del_cap;
+	dp.f = f, dp.v = v, dp.t = t, dp.p = p, dp.st = st;
+	KMALLOC(km, dp.dist_pre, n_ext);
+	KMALLOC(km, dp.inner_pre, n_ext);
+	KMALLOC(km, dp.hash_pre, n_ext);
+	if (n_threads > 1 && n_ext >= MG_GC1_PAR_MIN) { // the DP and the searches ahead of it, as the items of one kt_for()
+		gc_pipe_t pp;
 		nt = n_threads;
-		KCALLOC(km, spec, nt * MG_GC1_PAR_BLOCK);
-		KCALLOC(km, wk, nt);
-		par.gp = &gp, par.p = p, par.spec = spec, par.w = wk;
-	}
-
-	KMALLOC(km, qs, max_dist_q + 1);
-	m_dst = n_dst = 0, dst = 0;
-	for (i = 0; i < n_ext; ++i) { // core loop
-		gc_frag_t *ai = &a[i];
-		mg_lchain_t *li = &lc[ai->i];
-		if (nt > 0 && i == i1) { // search the next block ahead of the DP
-			double rt = st? realtime() : 0.0;
-			gc_spec_free(n_spec, spec);
-			i0 = i, i1 = i0 + nt * MG_GC1_PAR_BLOCK < n_ext? i0 + nt * MG_GC1_PAR_BLOCK : n_ext;
-			par.i0 = i0, n_spec = i1 - i0;
-			kt_for(nt, gc_spec_worker, &par, n_spec);
-			if (st) {
-				int64_t mx = 0;
-				for (k = 0; k < n_spec; ++k) {
-					st->cpu_spec += spec[k].cpu_ns * 1e-9;
-					if (spec[k].cpu_ns > mx) mx = spec[k].cpu_ns;
-				}
-				st->crit_spec += mx * 1e-9, st->t_spec += realtime() - rt, ++st->n_blk;
-			}
-		}
-		n_dst = gc_collect(km, &gp, i, p, i, t, &dst, &m_dst); // collect end points potentially reachable from _i_
-		{ // confirm reach-ability
-			int32_t k;
-			// test reach-ability without sequences
-			if (n_spec > 0 && gc_spec_match(n_dst, dst, &spec[i - i0])) {
-				mg_shortest_k_replay(km, n_dst, dst, MG_MAX_SHORT_K, spec[i - i0].n_ev, spec[i - i0].ev);
-			} else {
-				int64_t cpu = st? kt_thread_cpu_ns() : 0;
-				mg_shortest_k(km, g, li->v^1, n_dst, dst, max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
-				if (st) st->cpu_serial += (kt_thread_cpu_ns() - cpu) * 1e-9, ++st->n_serial;
-			}
-			// remove unreachable destinations
-			for (j = k = 0; j < n_dst; ++j) {
-				mg_path_dst_t *dj = &dst[j];
-				int32_t sc;
-				if (dj->n_path == 0) continue; // not reachable
-				sc = cal_sc(dj, li, lc, an, a, f, bw, ref_bonus, chn_pen_gap, max_del, del_cap);
-				if (sc == INT32_MIN) continue; // out of band
-				if (sc + li->score < 0) continue; // negative score and too low
-				dst[k++] = dst[j];
-			}
-			n_dst = k;
-		}
-		{ // DP
-			int32_t max_f = li->score, max_j = -1, max_d = -1, max_inner = 0;
-			uint32_t max_hash = 0;
-			for (j = 0; j < n_dst; ++j) {
-				mg_path_dst_t *dj = &dst[j];
-				int32_t sc;
-				sc = cal_sc(dj, li, lc, an, a, f, bw, ref_bonus, chn_pen_gap, max_del, del_cap);
-				if (sc == INT32_MIN) continue;
-				if (mg_dbg_flag & MG_DBG_GC1) {
-					mg_lchain_t *lj = &lc[a[dj->meta].i];
-					fprintf(stderr, "  [dst:%d] dst=%c%s[%d], n_path=%d, target=%d, opt_dist=%d, score=%d, q_intv=[%d,%d), g_intv=[%d,%d)\n", dj->meta, "><"[dj->v&1], g->seg[dj->v>>1].name, dj->v, dj->n_path, dj->target_dist - g->seg[li->v>>1].len, dj->dist - g->seg[li->v>>1].len, sc, lj->qs, lj->qe, lj->rs, lj->re);
-				}
-				if (sc > max_f) max_f = sc, max_j = dj->meta, max_d = dj->dist, max_hash = dj->hash, max_inner = dj->inner;
-			}
-			f[i] = max_f, p[i] = max_j;
-			li->dist_pre = max_d;
-			li->hash_pre = max_hash;
-			li->inner_pre = max_inner;
-			v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f;
-			if (mg_dbg_flag & MG_DBG_GC1) fprintf(stderr, " [opt:%d] opt=%d, max_f=%d\n", ai->i, max_j, max_f);
-		}
-	}
-	if (nt > 0) {
-		gc_spec_free(n_spec, spec);
+		memset(&pp, 0, sizeof(pp));
+		pp.gp = &gp, pp.p = p, pp.ahead = MG_GC1_AHEAD_T * nt, pp.dp = &dp;
+		KCALLOC(km, pp.state, n_ext);
+		KCALLOC(km, pp.spec, n_ext);
+		KCALLOC(km, pp.w, nt);
+		dp.pp = &pp;
+		kt_for(nt, gc_pipe_worker, &pp, n_ext + 1);
 		for (i = 0; i < nt; ++i)
-			if (wk[i].km) km_destroy(wk[i].km);
-		kfree(km, wk);
-		kfree(km, spec);
+			if (pp.w[i].km) km_destroy(pp.w[i].km);
+		kfree(km, pp.w);
+		kfree(km, pp.spec);
+		kfree(km, (void*)pp.state);
+	} else gc_dp_run(&dp); // core loop
+	for (i = 0; i < n_ext; ++i) {
+		mg_lchain_t *li = &lc[a[i].i];
+		li->dist_pre = dp.dist_pre[i], li->hash_pre = dp.hash_pre[i], li->inner_pre = dp.inner_pre[i];
 	}
+	kfree(km, dp.dist_pre); kfree(km, dp.inner_pre); kfree(km, dp.hash_pre);
 	if (st) st->n_ext = n_ext, st->nt = nt, st->rt = realtime() - st->rt;
-	kfree(km, dst);
-	kfree(km, qs);
 	if (mg_dbg_flag & MG_DBG_GC1) {
 		int32_t mmax_f = 0, mmax_i = -1;
 		for (i = 0; i < n_ext; ++i) if (f[i] > mmax_f) mmax_f = f[i], mmax_i = i;

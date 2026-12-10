@@ -114,6 +114,7 @@ static inline float mg_log2(float x) // NB: this doesn't work when x<2
 extern unsigned char seq_nt4_table[256];
 
 void mg_sketch(void *km, const char *str, int len, int w, int k, uint32_t rid, mg128_v *p);
+int mg_sketch_par(void *km, const char *str, int len, int w, int k, uint32_t rid, mg128_v *p, int n_threads); // as mg_sketch(); returns the chunks scanned twice
 
 void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, int32_t *n_);
 const uint64_t *mg_idx_hget(const void *h_, const uint64_t *q, int suflen, uint64_t minier, int *n);
@@ -123,6 +124,7 @@ void mg_idx_hfree(void *h_);
 // minimizer's hits are those of mg_idx_get(gi) and mg_idx_get(gi->fz) together, which
 // mg_idx_merge() puts back in one sorted list.  gi->occ already counts both.
 const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n);
+void mg_idx_prefetch(const mg_idx_t *gi, uint64_t minier); // a hint only: what mg_idx_get() will read first
 void mg_idx_merge(const uint64_t *fr, int32_t n_fr, const uint64_t *r, int32_t n_r, uint64_t *out);
 void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[]);
 
@@ -139,6 +141,11 @@ uint64_t *mg_chain_backtrack(void *km, int64_t n, const int32_t *f, const int64_
 							 int32_t extra_u, int32_t *n_u_, int32_t *n_v_);
 mg128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
 					  int is_cdna, int n_seg, int64_t n, mg128_t *a, int *n_u_, uint64_t **_u, void *km);
+typedef struct { // --dbg-qname: the last mg_lchain_rmq() on a thread
+	int64_t n_grp, n_max; // runs it was cut into, anchors in the longest
+	double t_fill, t_bt;  // wall time of the DP, and of the backtracking and compaction after it
+} mg_lc_stat_t;
+extern __thread mg_lc_stat_t mg_lc_stat;
 mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_skip, int cap_rmq_size, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
 					   int64_t n, mg128_t *a, int *n_u_, uint64_t **_u, void *km, int n_threads);
 mg_lchain_t *mg_lchain_gen(void *km, uint32_t hash, int qlen, int n_u, uint64_t *u, mg128_t *a);
@@ -158,6 +165,8 @@ typedef struct { // --dbg-qname: what the last mg_gchain1_dp() call on a thread 
 	double cpu_spec;   // CPU time of those searches
 	double crit_spec;  // sum over blocks of the slowest search in the block (CPU)
 	double cpu_serial; // CPU time of the searches the DP made itself (n_serial of them)
+	int64_t n_spec, n_miss;      // lchains searched ahead of the DP, and of those, the ones the DP searched again
+	int64_t dst_spec, dst_dp;    // for the lchains searched ahead: the candidates of those searches, and of the DP's
 } mg_gc1_stat_t;
 extern __thread mg_gc1_stat_t mg_gc1_stat;
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
@@ -195,6 +204,7 @@ void mg_str_write(void *km, kstring_t *s, int32_t len, char *str);
 void mg_str_reserve(void *km, kstring_t *s, int32_t len);
 
 void radix_sort_128x(mg128_t *beg, mg128_t *end);
+void radix_sort_128x_par(mg128_t *beg, mg128_t *end, int n_threads); // the same order as radix_sort_128x()
 void radix_sort_gfa64(uint64_t *beg, uint64_t *end);
 uint32_t ks_ksmall_uint32_t(size_t n, uint32_t arr[], size_t kk);
 

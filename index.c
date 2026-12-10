@@ -77,6 +77,17 @@ const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n)
 	return mg_idx_hget(b->h, b->p, gi->b, minier, n);
 }
 
+void mg_idx_prefetch(const mg_idx_t *gi, uint64_t minier) // ask for the cache lines mg_idx_get(gi, minier) probes first
+{
+	const mg_idx_bucket_t *b = &gi->B[minier & ((1U<<gi->b) - 1)];
+	const idxhash_t *h = (const idxhash_t*)b->h;
+	if (h && h->keys) {
+		khint_t i = __kh_h2b(idx_hash(minier>>gi->b<<1), h->bits);
+		__builtin_prefetch(&h->used[i>>5]);
+		__builtin_prefetch(&h->keys[i]);
+	}
+}
+
 void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[])
 {
 	int32_t i, c;
