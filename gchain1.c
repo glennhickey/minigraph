@@ -1,6 +1,9 @@
 #include <math.h>
 #include <string.h>
+#include <pthread.h>
+#include <zlib.h>
 #include "mgpriv.h"
+#include "sys.h"
 #include "ksort.h" // for radix sort
 #include "khashl.h" // for kh_hash_uint32()
 #include "gfa-priv.h"
@@ -753,6 +756,119 @@ static int32_t bridge_shortk(bridge_aux_t *aux, const mg_lchain_t *l0, const mg_
 	return 0;
 }
 
+/*
+ * --dbg-gwfa-dump PREFIX: write every bridge_gwfa() call of at least mg_gwfa_dump_min iterations, with its inputs and
+ * result, to PREFIX.txt (one GWI line per call), and for each input file the graph it was mapped to, to
+ * PREFIX.<file>.gwg.gz, so that a call can be replayed on its own. The graph is written as it is in memory (its arcs in
+ * their order, which GWFA visits them in), with the sequences of the connected components the recorded calls start in.
+ */
+char *mg_gwfa_dump_prefix = 0;
+int64_t mg_gwfa_dump_min = 1000000;
+int32_t mg_gwfa_dump_fi = 0; // the input file being mapped
+static FILE *gwfa_dump_fp = 0;
+static pthread_mutex_t gwfa_dump_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int32_t gwfa_dump_id = 0, gwfa_dump_n = 0, gwfa_dump_m = 0;
+static uint32_t *gwfa_dump_seg = 0; // the segments the calls recorded for this file start from
+static int64_t gwfa_stat_n = 0, gwfa_stat_iter = 0, gwfa_stat_us = 0; // all calls of this file, recorded or not
+
+static void gwfa_dump(const gfa_edopt_t *opt, int32_t s_term, int32_t qs, int32_t qe, const char *q, uint32_t v0, int32_t off0,
+					  uint32_t v1, int32_t off1, const gfa_edrst_t *r, double dt)
+{
+	int32_t j;
+	pthread_mutex_lock(&gwfa_dump_mtx);
+	if (gwfa_dump_fp == 0) {
+		char *fn = (char*)malloc(strlen(mg_gwfa_dump_prefix) + 8);
+		sprintf(fn, "%s.txt", mg_gwfa_dump_prefix);
+		if ((gwfa_dump_fp = fopen(fn, "w")) == 0) {
+			fprintf(stderr, "[E::%s] can't write %s\n", __func__, fn);
+			exit(1);
+		}
+		free(fn);
+	}
+	fprintf(gwfa_dump_fp, "GWI\t%d\t%d\t%d\t%d\t%d\t%u\t%d\t%u\t%d\t%d\t%ld\t%d\t%d\t%d\t%d\t%.4f\t%d\t%ld\t%d\t%d\t%d\t%d\t",
+			gwfa_dump_id++, mg_gwfa_dump_fi, qs, qe, qe - qs, v0, off0, v1, off1, s_term, (long)opt->i_term, opt->max_lag, opt->bw_dyn,
+			opt->max_chk, opt->drop_inf, dt, r->s, (long)r->n_iter, r->s >= 0? (int32_t)r->end_v : -1, r->s >= 0? r->end_off : -1,
+			r->s >= 0? r->wlen : -1, r->s >= 0? r->nv : 0);
+	if (r->s >= 0)
+		for (j = 0; j < r->nv; ++j)
+			fprintf(gwfa_dump_fp, j? ",%d" : "%d", r->v[j]);
+	else fputc('*', gwfa_dump_fp);
+	fputc('\t', gwfa_dump_fp);
+	fwrite(q, 1, qe - qs, gwfa_dump_fp);
+	fputc('\n', gwfa_dump_fp);
+	fflush(gwfa_dump_fp);
+	if (gwfa_dump_n == gwfa_dump_m) {
+		gwfa_dump_m = gwfa_dump_m? gwfa_dump_m<<1 : 64;
+		gwfa_dump_seg = (uint32_t*)realloc(gwfa_dump_seg, gwfa_dump_m * sizeof(uint32_t));
+	}
+	gwfa_dump_seg[gwfa_dump_n++] = v0>>1;
+	pthread_mutex_unlock(&gwfa_dump_mtx);
+}
+
+static void gwfa_gzwrite(gzFile fp, const void *p, size_t n) // gzwrite() takes an unsigned length
+{
+	const char *c = (const char*)p;
+	while (n > 0) {
+		unsigned m = n < (1U<<30)? (unsigned)n : 1U<<30;
+		if (gzwrite(fp, c, m) != (int)m) {
+			fprintf(stderr, "[E::%s] write error\n", __func__);
+			exit(1);
+		}
+		c += m, n -= m;
+	}
+}
+
+// called between mapping a file and augmenting the graph with it, from one thread
+void mg_gwfa_dump_graph(const gfa_t *g)
+{
+	uint8_t *mark;
+	uint32_t i, *stack, n_stack = 0;
+	char *fn;
+	gzFile fp;
+	fprintf(stderr, "GWS\tfile=%d\tn_call=%ld\tn_iter=%ld\tsec=%.3f\tn_dump=%d\n", mg_gwfa_dump_fi, (long)gwfa_stat_n, (long)gwfa_stat_iter,
+			gwfa_stat_us * 1e-6, gwfa_dump_n);
+	gwfa_stat_n = gwfa_stat_iter = gwfa_stat_us = 0;
+	if (gwfa_dump_n == 0) return;
+	mark = (uint8_t*)calloc(g->n_seg, 1);
+	stack = (uint32_t*)malloc(g->n_seg * sizeof(uint32_t));
+	for (i = 0; i < (uint32_t)gwfa_dump_n; ++i) // mark the components the recorded calls start in
+		if (!mark[gwfa_dump_seg[i]])
+			mark[gwfa_dump_seg[i]] = 1, stack[n_stack++] = gwfa_dump_seg[i];
+	while (n_stack > 0) {
+		uint32_t x = stack[--n_stack], o;
+		for (o = 0; o < 2; ++o) { // the arcs are symmetric, so the arcs out of both sides reach the whole component
+			uint32_t v = x<<1|o, nv = gfa_arc_n(g, v), j;
+			const gfa_arc_t *av = gfa_arc_a(g, v);
+			for (j = 0; j < nv; ++j)
+				if (!mark[av[j].w>>1])
+					mark[av[j].w>>1] = 1, stack[n_stack++] = av[j].w>>1;
+		}
+	}
+	fn = (char*)malloc(strlen(mg_gwfa_dump_prefix) + 32);
+	sprintf(fn, "%s.%d.gwg.gz", mg_gwfa_dump_prefix, mg_gwfa_dump_fi);
+	if ((fp = gzopen(fn, "wb1")) == 0) {
+		fprintf(stderr, "[E::%s] can't write %s\n", __func__, fn);
+		exit(1);
+	}
+	gwfa_gzwrite(fp, "GWG1", 4);
+	gwfa_gzwrite(fp, &g->n_seg, 4);
+	gwfa_gzwrite(fp, &g->n_arc, 8);
+	for (i = 0; i < g->n_seg; ++i) {
+		const gfa_seg_t *s = &g->seg[i];
+		int32_t l = strlen(s->name);
+		gwfa_gzwrite(fp, &s->len, 4);
+		gwfa_gzwrite(fp, &l, 4);
+		gwfa_gzwrite(fp, s->name, l);
+		gwfa_gzwrite(fp, &mark[i], 1);
+		if (mark[i]) gwfa_gzwrite(fp, s->seq, s->len);
+	}
+	gwfa_gzwrite(fp, g->arc, g->n_arc * sizeof(gfa_arc_t));
+	gwfa_gzwrite(fp, g->idx, (size_t)g->n_seg * 2 * sizeof(uint64_t));
+	gzclose(fp);
+	free(fn); free(stack); free(mark);
+	gwfa_dump_n = 0;
+}
+
 static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max_ed, int32_t gdp_drop, const mg_lchain_t *l0, const mg_lchain_t *l1, int32_t *ed)
 {
 	uint32_t v0 = l0->v, v1 = l1->v;
@@ -760,6 +876,7 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 	void *z;
 	gfa_edopt_t opt;
 	gfa_edrst_t r;
+	double t0 = mg_gwfa_dump_prefix? realtime() : 0.0;
 
 	*ed = -1;
 	end0 = l0->re - kmer_size;
@@ -770,6 +887,13 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 	opt.i_term = aux->max_iter, opt.drop_inf = gdp_drop;
 	z = gfa_ed_init(aux->km, &opt, aux->g, aux->es, qe - qs, &aux->qseq[qs], v0, end0);
 	gfa_ed_step(z, v1, end1, gdp_max_ed, &r);
+	if (mg_gwfa_dump_prefix) {
+		__sync_fetch_and_add(&gwfa_stat_n, 1);
+		__sync_fetch_and_add(&gwfa_stat_iter, r.n_iter);
+		__sync_fetch_and_add(&gwfa_stat_us, (int64_t)((realtime() - t0) * 1e6));
+	}
+	if (mg_gwfa_dump_prefix && r.n_iter >= mg_gwfa_dump_min)
+		gwfa_dump(&opt, gdp_max_ed, qs, qe, &aux->qseq[qs], v0, end0, v1, end1, &r, realtime() - t0);
 	gfa_ed_destroy(z);
 	//fprintf(stdout, "qs=%d,qe=%d,v0=%c%s:%d:%d,v1=%c%s:%d,s=%d,nv=%d\n", qs, qe, "><"[v0&1], aux->g->seg[v0>>1].name, end0, aux->g->seg[v0>>1].len - end0 - 1, "><"[v1&1], aux->g->seg[v1>>1].name, end1, r.s, r.nv);
 	if (r.s < 0) return 0;
