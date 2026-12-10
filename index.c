@@ -70,6 +70,17 @@ const uint64_t *mg_idx_hget(const void *h_, const uint64_t *q, int suflen, uint6
 	}
 }
 
+void mg_idx_prefetch(const mg_idx_t *gi, uint64_t minier)
+{
+	const mg_idx_bucket_t *b = &gi->B[minier & ((1U<<gi->b) - 1)];
+	const idxhash_t *h = (const idxhash_t*)b->h;
+	khint_t i;
+	if (h == 0 || h->keys == 0) return;
+	i = __kh_h2b((khint_t)idx_hash(minier >> gi->b << 1), h->bits); // where mg_hidx_get() starts probing
+	__builtin_prefetch(&h->used[i>>5]);
+	__builtin_prefetch(&h->keys[i]);
+}
+
 const uint64_t *mg_idx_get(const mg_idx_t *gi, uint64_t minier, int *n)
 {
 	int mask = (1<<gi->b) - 1;
