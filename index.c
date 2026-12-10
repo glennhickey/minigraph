@@ -511,7 +511,7 @@ mg_idx_t *mg_index(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *
  * connected component of the graph is left alone by the files that do not map to it.
  *
  * mg_frz_init() indexes, once, the components that hold nothing gfa_augment() made or split (no
- * gfa_seg_t::frz of -1), numbering their segments 0.. in graph order and tagging each with frz = its
+ * gfa_seg_t::frz of -1) and no non-reference segment (rank > 0) from an earlier construction, numbering their segments 0.. in graph order and tagging each with frz = its
  * number+1.  gfa_augment() keeps a whole segment's tag and gives the pieces of a split one -1, and keeps
  * the segments in order, so mg_frz_update() finds each frozen segment's id now in one pass, and knows a
  * frozen segment was split when one is missing.  The ids can only shift up, in order, so it renumbers
@@ -552,7 +552,9 @@ mg_frz_t *mg_frz_init(gfa_t *g, const mg_idxopt_t *io, int n_threads)
 	KCALLOC(0, touched, g->n_seg);
 	for (i = 0; i < g->n_seg; ++i) {
 		if (g->seg[i].frz > 0) g->seg[i].frz = 0; // from an earlier frozen index
-		if (g->seg[i].frz < 0) touched[uf_find(par, i)] = 1;
+		// a component with non-reference segments was built by graph generation (an earlier batch of a construction),
+		// and the input will most likely change it again: freezing it would only index it twice
+		if (g->seg[i].frz < 0 || g->seg[i].rank > 0) touched[uf_find(par, i)] = 1;
 	}
 
 	// number the frozen segments in graph order
