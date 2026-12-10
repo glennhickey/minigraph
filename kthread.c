@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200112L // for clock_gettime()
 #include <pthread.h>
 #include <stdlib.h>
 #include <limits.h>
 #include <stdint.h>
+#include <time.h>
 #include "kthread.h"
 
 #if (defined(WIN32) || defined(_WIN32)) && defined(_MSC_VER)
@@ -11,6 +13,20 @@
 /************
  * kt_for() *
  ************/
+
+/* Debugging: the CPU time of a thread, and of the worker threads of the kt_for() calls a thread makes while
+ * kt_for_cpu_ns is set, in nanoseconds (each worker adds its own when it ends) */
+__thread volatile int64_t *kt_for_cpu_ns;
+
+int64_t kt_thread_cpu_ns(void)
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+	struct timespec ts;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+		return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+	return 0;
+}
 
 struct kt_for_t;
 
@@ -25,6 +41,7 @@ typedef struct kt_for_t {
 	ktf_worker_t *w;
 	void (*func)(void*,long,int);
 	void *data;
+	volatile int64_t *cpu_ns; // the caller's kt_for_cpu_ns
 } kt_for_t;
 
 static inline long steal_work(kt_for_t *t)
@@ -48,6 +65,7 @@ static void *ktf_worker(void *data)
 	}
 	while ((i = steal_work(w->t)) >= 0)
 		w->t->func(w->t->data, i, w - w->t->w);
+	if (w->t->cpu_ns) __sync_fetch_and_add(w->t->cpu_ns, kt_thread_cpu_ns());
 	pthread_exit(0);
 }
 
@@ -57,7 +75,7 @@ void kt_for(int n_threads, void (*func)(void*,long,int), void *data, long n)
 		int i;
 		kt_for_t t;
 		pthread_t *tid;
-		t.func = func, t.data = data, t.n_threads = n_threads, t.n = n;
+		t.func = func, t.data = data, t.n_threads = n_threads, t.n = n, t.cpu_ns = kt_for_cpu_ns;
 		t.w = (ktf_worker_t*)calloc(n_threads, sizeof(ktf_worker_t));
 		tid = (pthread_t*)calloc(n_threads, sizeof(pthread_t));
 		for (i = 0; i < n_threads; ++i)

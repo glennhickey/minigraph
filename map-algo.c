@@ -5,12 +5,14 @@
 #include "mgpriv.h"
 #include "khashl.h"
 #include "sys.h"
+#include "kthread.h"
 
 struct mg_tbuf_s {
 	void *km;
 	int frag_gap;
 	int n_threads;             // thread budget of the enclosing kt_for(), for intra-sequence parallelism
 	volatile int64_t *rem_len; // total length of the query sequences not finished yet; shared by all buffers
+	int32_t dbg_off;           // --dbg-qname: where the query starts on its contig, if it is a piece of one
 };
 
 mg_tbuf_t *mg_tbuf_init(void)
@@ -36,6 +38,11 @@ void *mg_tbuf_get_km(mg_tbuf_t *b)
 void mg_tbuf_set_par(mg_tbuf_t *b, int n_threads, volatile int64_t *rem_len)
 {
 	b->n_threads = n_threads, b->rem_len = rem_len;
+}
+
+void mg_tbuf_set_dbg_off(mg_tbuf_t *b, int32_t off)
+{
+	b->dbg_off = off;
 }
 
 #define MG_LC_PAR_MIN_A 50000 // don't thread the chaining of a query with fewer anchors than this
@@ -439,12 +446,26 @@ static void mm_filter_bad_seeds_alt(void *km, int as1, int cnt1, mg128_t *a, int
 	kfree(km, K);
 }
 
-static double print_time(double t0, int stage, const char *qname)
+typedef struct { // --dbg-qname: the clocks of a query's stages
+	double rt;               // wall clock at the start of the stage
+	int64_t cpu;             // CPU time of this thread at the start of the stage, in ns
+	volatile int64_t cpu_ns; // CPU time of the threads the stage's kt_for() calls started, in ns
+} mg_dbg_clk_t;
+
+static void dbg_clk_start(mg_dbg_clk_t *c)
 {
-	double t;
-	t = realtime();
-	fprintf(stderr, "Q%d\t%s\t%.3f\n", stage, qname, t - t0);
-	return t;
+	c->rt = realtime(), c->cpu = kt_thread_cpu_ns(), c->cpu_ns = 0;
+	kt_for_cpu_ns = &c->cpu_ns;
+}
+
+// Q<stage>  qname:start-end (the piece of the contig)  wall  CPU (all threads)  threads given  time since start
+static void print_time(mg_dbg_clk_t *c, int stage, const char *qname, int32_t off, int32_t qlen, int nt)
+{
+	double rt = realtime();
+	int64_t cpu = kt_thread_cpu_ns();
+	fprintf(stderr, "Q%d\t%s:%d-%d\t%.3f\t%.3f\t%d\t%.3f\n", stage, qname, off, off + qlen, rt - c->rt, (cpu - c->cpu + c->cpu_ns) * 1e-9,
+			nt, rt - mg_realtime0);
+	c->rt = rt, c->cpu = cpu, c->cpu_ns = 0;
 }
 
 void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **seqs, mg_gchains_t **gcs, mg_tbuf_t *b, const mg_mapopt_t *opt, const char *qname)
@@ -461,7 +482,8 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	char *seq_cat;
 	km_stat_t kmst;
 	float tmp, chn_pen_gap, chn_pen_skip;
-	double t = 0.0;
+	mg_dbg_clk_t clk;
+	int nt_dbg = 1;
 	mg_gc_rescue_t gc_rescue;
 
 	for (i = 0, qlen_sum = 0; i < n_segs; ++i)
@@ -474,6 +496,7 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	hash ^= kh_hash_uint32(qlen_sum) + kh_hash_uint32(opt->seed);
 	hash  = kh_hash_uint32(hash);
 
+	if (mg_dbg_flag & MG_DBG_QNAME) dbg_clk_start(&clk);
 	collect_minimizers(b->km, opt, gi, n_segs, qlens, seqs, &mv);
 	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(b->km, &mv, opt->occ_max1, opt->q_occ_frac);
 	if (opt->flag & MG_M_HEAP_SORT) a = collect_seed_hits_heap(b->km, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos);
@@ -501,20 +524,21 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	chn_pen_gap = opt->chn_pen_gap * tmp;
 	chn_pen_skip = opt->chn_pen_skip * tmp;
 
-	if (mg_dbg_flag & MG_DBG_QNAME) t = realtime();
+	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 0, qname, b->dbg_off, qlen_sum, 1);
 	if (n_a == 0) {
 		if (a) kfree(b->km, a);
 		a = 0, n_lc = 0, u = 0;
 	} else {
 		if (opt->flag & MG_M_RMQ) {
+			nt_dbg = mg_lc_threads(b, opt, qlen_sum, n_a);
 			a = mg_lchain_rmq(opt->max_gap, opt->max_gap_pre, opt->bw, opt->max_lc_skip, opt->rmq_size_cap, opt->min_lc_cnt, opt->min_lc_score,
-							  chn_pen_gap, chn_pen_skip, n_a, a, &n_lc, &u, b->km, mg_lc_threads(b, opt, qlen_sum, n_a));
+							  chn_pen_gap, chn_pen_skip, n_a, a, &n_lc, &u, b->km, nt_dbg);
 		} else {
 			a = mg_lchain_dp(max_chain_gap_ref, max_chain_gap_qry, opt->bw, opt->max_lc_skip, opt->max_lc_iter, opt->min_lc_cnt, opt->min_lc_score,
 							 chn_pen_gap, chn_pen_skip, is_splice, n_segs, n_a, a, &n_lc, &u, b->km);
 		}
 	}
-	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 1, qname);
+	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 1, qname, b->dbg_off, qlen_sum, nt_dbg), nt_dbg = 1;
 
 	if (opt->bw_long > opt->bw && (opt->flag & (MG_M_SPLICE|MG_M_SR)) == 0 && n_segs == 1 && n_lc > 1) { // re-chain/long-join for long sequences
 		int32_t st = (int32_t)a[0].y, en = (int32_t)a[(int32_t)u[0] - 1].y;
@@ -523,8 +547,9 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 			for (i = 0, n_a = 0; i < n_lc; ++i) n_a += (int32_t)u[i];
 			kfree(b->km, u);
 			radix_sort_128x(a, a + n_a);
+			nt_dbg = -mg_lc_threads(b, opt, qlen_sum, n_a); // negative: the query was chained again
 			a = mg_lchain_rmq(opt->max_gap, opt->max_gap_pre, opt->bw_long, opt->max_lc_skip, opt->rmq_size_cap, opt->min_lc_cnt, opt->min_lc_score,
-							  chn_pen_gap, chn_pen_skip, n_a, a, &n_lc, &u, b->km, mg_lc_threads(b, opt, qlen_sum, n_a));
+							  chn_pen_gap, chn_pen_skip, n_a, a, &n_lc, &u, b->km, -nt_dbg);
 		}
 	}
 
@@ -560,7 +585,7 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	} else lc = 0;
 	kfree(b->km, mini_pos);
 	kfree(b->km, u);
-	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 2, qname);
+	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 2, qname, b->dbg_off, qlen_sum, nt_dbg);
 
 	if (mg_dbg_flag & MG_DBG_LCHAIN)
 		mg_print_lchain(stdout, gi, n_lc, lc, a, qname);
@@ -573,13 +598,20 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	gc_rescue.mask_level = opt->mask_level, gc_rescue.pri_ratio = opt->pri_ratio, gc_rescue.min_diff = gi->k * 2;
 	gc_rescue.best_n = (opt->flag & MG_M_PRINT_2ND)? opt->best_n : 0; // a secondary chain that is not printed is as good as filtered
 	gc_rescue.min_gc_cnt = opt->min_gc_cnt, gc_rescue.min_gc_score = opt->min_gc_score; // as mg_gchain_gen(), mg_gchain_set_parent() and mg_gchain_flt_sub() get them below
+	nt_dbg = mg_par_threads(b, opt, qlen_sum);
 	n_gc = mg_gchain1_dp(b->km, gi->g, &n_lc, lc, qlen_sum, opt->bw_long, opt->bw_long, opt->bw_long, opt->max_gc_skip, opt->ref_bonus,
 						 chn_pen_gap, chn_pen_skip, opt->gc_mask_level >= 0.0f? opt->gc_mask_level : opt->mask_level, opt->gc_max_del, opt->gc_del_cap, a, &u,
-						 opt->gc_rescue? &gc_rescue : 0, mg_par_threads(b, opt, qlen_sum));
-	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 3, qname);
+						 opt->gc_rescue? &gc_rescue : 0, nt_dbg);
+	if (mg_dbg_flag & MG_DBG_QNAME) {
+		const mg_gc1_stat_t *st = &mg_gc1_stat;
+		print_time(&clk, 3, qname, b->dbg_off, qlen_sum, nt_dbg);
+		fprintf(stderr, "QD\t%s:%d-%d\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f\n", qname, b->dbg_off, b->dbg_off + qlen_sum,
+				st->n_lc, st->n_ext, st->nt, st->n_blk, st->rt, st->t_spec, st->cpu_spec, st->crit_spec, st->n_serial, st->cpu_serial);
+	}
+	nt_dbg = mg_par_threads(b, opt, qlen_sum);
 	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, opt->gdp_max_iter, n_segs, seq_cat,
-						   mg_par_threads(b, opt, qlen_sum)); // the gap-count threshold is inside
-	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 4, qname);
+						   nt_dbg); // the gap-count threshold is inside
+	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 4, qname, b->dbg_off, qlen_sum, nt_dbg);
 	gcs[0]->rep_len = rep_len;
 	kfree(b->km, a);
 	kfree(b->km, lc);
@@ -589,13 +621,17 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	mg_gchain_flt_sub(opt->pri_ratio, gi->k * 2, opt->best_n, gcs[0]->n_gc, gcs[0]->gc);
 	mg_gchain_drop_flt(b->km, gcs[0]);
 	mg_gchain_set_mapq(b->km, gcs[0], qlen_sum, mv.n, opt->min_gc_score);
+	nt_dbg = opt->par_align? mg_par_threads(b, opt, qlen_sum) : 1;
 	if ((opt->flag&MG_M_CIGAR) && n_segs == 1) {
-		mg_gchain_cigar(b->km, gi->g, gi->es, seq_cat, gcs[0], qname, opt, opt->par_align? mg_par_threads(b, opt, qlen_sum) : 1);
+		mg_gchain_cigar(b->km, gi->g, gi->es, seq_cat, gcs[0], qname, opt, nt_dbg);
 		if (!(opt->flag&MG_M_NO_DS))
 			mg_gchain_gen_ds(b->km, gi->g, gi->es, seq_cat, gcs[0]);
 	}
 	kfree(b->km, seq_cat);
-	if (mg_dbg_flag & MG_DBG_QNAME) t = print_time(t, 5, qname);
+	if (mg_dbg_flag & MG_DBG_QNAME) {
+		print_time(&clk, 5, qname, b->dbg_off, qlen_sum, nt_dbg);
+		kt_for_cpu_ns = 0;
+	}
 
 	if (b->km) {
 		km_stat(b->km, &kmst);

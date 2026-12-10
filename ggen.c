@@ -23,6 +23,7 @@ typedef struct {
 	mg_tbuf_t **buf;
 	maprst_t *r;
 	uint64_t *ord; // sequence indices sorted by length in the descending order
+	int32_t *off;  // --dbg-qname: where each sequence starts on its contig, if it is a piece of one
 	volatile int64_t rem_len; // total length of the sequences not mapped yet; for intra-sequence parallel chaining
 } step_t;
 
@@ -30,8 +31,11 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 {
     step_t *s = (step_t*)_data;
 	i = (int32_t)s->ord[i];
-	if (mg_dbg_flag & MG_DBG_QNAME)
-		fprintf(stderr, "QR\t%s\t%d\t%d\n", s->r->seq[i].name, tid, s->r->seq[i].l_seq);
+	if (mg_dbg_flag & MG_DBG_QNAME) {
+		fprintf(stderr, "QR\t%s:%d-%d\t%d\t%d\t%.3f\n", s->r->seq[i].name, s->off[i], s->off[i] + s->r->seq[i].l_seq, tid, s->r->seq[i].l_seq,
+				realtime() - mg_realtime0);
+		mg_tbuf_set_dbg_off(s->buf[tid], s->off[i]);
+	}
 	if ((s->opt->flag & MG_M_SKIP_GCHECK) == 0 && mg_verbose >= 2) {
 		if (gfa_sseq_get(s->gi->g, s->r->seq[i].name) >= 0)
 			fprintf(stderr, "[W::%s] stable sequence \"%s\" already present in the graph. This will lead to inconsistent rGFA.\n",
@@ -80,9 +84,14 @@ static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, in
 {
 	step_t s;
 	int i;
+	double rt0 = realtime(), cpu0 = cputime();
 
 	s.gi = gi, s.opt = opt, s.r = r;
 	KMALLOC(0, s.ord, r->n_seq);
+	KCALLOC(0, s.off, r->n_seq);
+	for (i = 1; i < r->n_seq; ++i) // the pieces of a contig (mg_qpiece_split()) share its name, and follow one another
+		if (r->seq[i].name == r->seq[i-1].name)
+			s.off[i] = s.off[i-1] + r->seq[i-1].l_seq;
 	for (i = 0, s.rem_len = 0; i < r->n_seq; ++i) { // map long sequences first for better load balancing
 		s.ord[i] = (uint64_t)(INT32_MAX - r->seq[i].l_seq) << 32 | i;
 		s.rem_len += r->seq[i].l_seq;
@@ -94,7 +103,9 @@ static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, in
 		mg_tbuf_set_par(s.buf[i], n_threads, &s.rem_len);
 	}
 	kt_for(n_threads, worker_for, &s, r->n_seq);
-	free(s.ord);
+	free(s.ord); free(s.off);
+	if (mg_dbg_flag & MG_DBG_QNAME)
+		fprintf(stderr, "QW\t%d\t%.3f\t%.3f\t%d\n", r->n_seq, realtime() - rt0, cputime() - cpu0, n_threads);
 	if (mg_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %d sequence(s) to the graph\n", __func__,
 				realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), r->n_seq);

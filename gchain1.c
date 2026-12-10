@@ -6,6 +6,9 @@
 #include "gfa-priv.h"
 #include "kalloc.h"
 #include "kthread.h"
+#include "sys.h"
+
+__thread mg_gc1_stat_t mg_gc1_stat;
 
 typedef struct {
 	uint32_t srt;
@@ -421,6 +424,7 @@ static int32_t gc_collect(void *km, const gc_param_t *gp, int32_t i, const int64
 
 typedef struct {
 	int32_t n_dst, n_ev, fail;
+	int64_t cpu_ns;     // --dbg-qname: the CPU time of the search
 	mg_path_dst_t *dst; // the candidates collected with p[j] for j < i0
 	mg_sk_event_t *ev;  // what the search for them recorded
 	void *km;           // the arena of dst and ev
@@ -463,7 +467,9 @@ static void gc_spec_worker(void *data, long k, int tid) // kt_for() callback: lc
 	memcpy(sp->dst, w->dst, sp->n_dst * sizeof(mg_path_dst_t));
 	memset(&rec, 0, sizeof(rec));
 	rec.km = w->km;
+	if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns = -kt_thread_cpu_ns();
 	mg_shortest_k_rec(w->km, gp->g, li->v^1, sp->n_dst, sp->dst, gp->max_dist_g + (gp->g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, &rec);
+	if (mg_dbg_flag & MG_DBG_QNAME) sp->cpu_ns += kt_thread_cpu_ns();
 	sp->n_ev = rec.n, sp->ev = rec.a, sp->fail = rec.fail;
 }
 
@@ -493,7 +499,7 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
 					  const mg_gc_rescue_t *rescue, int n_threads)
 {
-	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_, nt = 0, i0 = 0, i1 = 0;
+	int32_t i, j, k, m_dst, n_dst, n_ext, n_u, n_v, n_lc = *n_lc_, nt = 0, i0 = 0, i1 = 0, n_spec = 0;
 	int32_t *f, *v, *t;
 	int64_t *p;
 	uint64_t *u;
@@ -505,10 +511,12 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 	gc_par_t par;
 	gc_spec_t *spec = 0;
 	gc_worker_t *wk = 0;
+	mg_gc1_stat_t *st = (mg_dbg_flag & MG_DBG_QNAME)? &mg_gc1_stat : 0;
 	int32_t max_dist_g_del = max_dist_g > max_del? max_dist_g : max_del; // candidate limits, widened for long deletions; cal_sc() still caps the length difference at bw unless the chains touch on the query, but not the graph distance
 	int32_t bw_del = bw > max_del? bw : max_del;
 
 	*u_ = 0;
+	if (st) memset(st, 0, sizeof(*st)), st->n_lc = n_lc, st->rt = realtime();
 	if (n_lc == 0) return 0;
 
 	KMALLOC(km, a, n_lc);
@@ -556,19 +564,31 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 		gc_frag_t *ai = &a[i];
 		mg_lchain_t *li = &lc[ai->i];
 		if (nt > 0 && i == i1) { // search the next block ahead of the DP
-			gc_spec_free(i1 - i0, spec);
+			double rt = st? realtime() : 0.0;
+			gc_spec_free(n_spec, spec);
 			i0 = i, i1 = i0 + nt * MG_GC1_PAR_BLOCK < n_ext? i0 + nt * MG_GC1_PAR_BLOCK : n_ext;
-			par.i0 = i0;
-			kt_for(nt, gc_spec_worker, &par, i1 - i0);
+			par.i0 = i0, n_spec = i1 - i0;
+			kt_for(nt, gc_spec_worker, &par, n_spec);
+			if (st) {
+				int64_t mx = 0;
+				for (k = 0; k < n_spec; ++k) {
+					st->cpu_spec += spec[k].cpu_ns * 1e-9;
+					if (spec[k].cpu_ns > mx) mx = spec[k].cpu_ns;
+				}
+				st->crit_spec += mx * 1e-9, st->t_spec += realtime() - rt, ++st->n_blk;
+			}
 		}
 		n_dst = gc_collect(km, &gp, i, p, i, t, &dst, &m_dst); // collect end points potentially reachable from _i_
 		{ // confirm reach-ability
 			int32_t k;
 			// test reach-ability without sequences
-			if (nt > 0 && gc_spec_match(n_dst, dst, &spec[i - i0]))
+			if (n_spec > 0 && gc_spec_match(n_dst, dst, &spec[i - i0])) {
 				mg_shortest_k_replay(km, n_dst, dst, MG_MAX_SHORT_K, spec[i - i0].n_ev, spec[i - i0].ev);
-			else
+			} else {
+				int64_t cpu = st? kt_thread_cpu_ns() : 0;
 				mg_shortest_k(km, g, li->v^1, n_dst, dst, max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
+				if (st) st->cpu_serial += (kt_thread_cpu_ns() - cpu) * 1e-9, ++st->n_serial;
+			}
 			// remove unreachable destinations
 			for (j = k = 0; j < n_dst; ++j) {
 				mg_path_dst_t *dj = &dst[j];
@@ -604,12 +624,13 @@ int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc,
 		}
 	}
 	if (nt > 0) {
-		gc_spec_free(i1 - i0, spec);
+		gc_spec_free(n_spec, spec);
 		for (i = 0; i < nt; ++i)
 			if (wk[i].km) km_destroy(wk[i].km);
 		kfree(km, wk);
 		kfree(km, spec);
 	}
+	if (st) st->n_ext = n_ext, st->nt = nt, st->rt = realtime() - st->rt;
 	kfree(km, dst);
 	kfree(km, qs);
 	if (mg_dbg_flag & MG_DBG_GC1) {

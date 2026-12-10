@@ -133,6 +133,8 @@ int mg_frz_update(mg_frz_t *fz, const gfa_t *g, int n_threads);
 void mg_frz_destroy(mg_frz_t *fz);
 mg_idx_t *mg_index_frz(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo, const mg_frz_t *fz);
 
+void mg_tbuf_set_dbg_off(mg_tbuf_t *b, int32_t off); // --dbg-qname: the query is a piece of its contig, starting at off
+
 uint64_t *mg_chain_backtrack(void *km, int64_t n, const int32_t *f, const int64_t *p, int32_t *v, int32_t *t, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
 							 int32_t extra_u, int32_t *n_u_, int32_t *n_v_);
 mg128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
@@ -149,6 +151,15 @@ typedef struct { // --gc-rescue: what the selection of chains after mg_gchain1_d
 } mg_gc_rescue_t;
 void mg_shortest_k_rec(void *km0, const gfa_t *g, uint32_t src, int32_t n_dst, mg_path_dst_t *dst, int32_t max_dist, int32_t max_k, mg_sk_rec_t *rec);
 void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t max_k, int32_t n_ev, const mg_sk_event_t *ev);
+typedef struct { // --dbg-qname: what the last mg_gchain1_dp() call on a thread did
+	int32_t n_lc, n_ext, nt, n_blk, n_serial;
+	double rt;         // wall time of the DP loop, from the start
+	double t_spec;     // wall time of the searches ahead of the DP (all blocks)
+	double cpu_spec;   // CPU time of those searches
+	double crit_spec;  // sum over blocks of the slowest search in the block (CPU)
+	double cpu_serial; // CPU time of the searches the DP made itself (n_serial of them)
+} mg_gc1_stat_t;
+extern __thread mg_gc1_stat_t mg_gc1_stat;
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
 					  const mg_gc_rescue_t *rescue, int n_threads);
