@@ -44,6 +44,7 @@ void mg_idx_destroy(mg_idx_t *gi)
 		free(gi->B);
 	}
 	gfa_edseq_destroy(gi->n_seg, gi->es);
+	mg_skipm_destroy(gi->sm);
 	free(gi->occ.a);
 	free(gi);
 }
@@ -152,19 +153,23 @@ void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, i
 	return h;
 }
 
-/*************************************
- * Reference intervals not indexed *
- *************************************/
+/********************************
+ * Reference intervals left out *
+ ********************************/
 
 /*
- * Graph generation can leave reference intervals, such as the satellite arrays of centromeres, out of the
- * index (--ggs-skip).  A query then has no anchors in them: it is not chained or aligned through them, and
- * adds no event inside them, while it maps as before elsewhere.  A reference (rank-0) segment loses its
- * minimizers that end inside an interval.  A non-reference segment is left out if the non-reference
- * segments it is linked to through non-reference segments only attach to reference segments wholly inside
- * intervals: the alleles of a bubble within an array, but not those of one reaching past its ends.  An
- * interval's name is a reference sequence's stable name, or its last field after '#' or '|' (chr1 for
- * CHM13#0#chr1).
+ * Graph generation can leave reference intervals, such as the satellite arrays of centromeres, out of
+ * mapping (--ggs-skip).  A query then has no anchors in them: it is not chained or aligned through them,
+ * and adds no event inside them, while it maps as before elsewhere.  The whole graph is still indexed, so
+ * every minimizer keeps its occurrence count and the repeat threshold (occ_max1) is the one without
+ * --ggs-skip; only the hits inside the intervals are dropped, after the threshold, when seeds are collected.
+ * (Leaving them out of the index instead would make the copies of a repeat outside the intervals look rare:
+ * skipping the core of an array but not its flanks gave the query's whole array anchors to the flanks.)
+ * A hit on a reference (rank-0) segment is left out if the minimizer ends inside an interval.  A
+ * non-reference segment is left out if the non-reference segments it is linked to through non-reference
+ * segments only attach to reference segments wholly inside intervals: the alleles of a bubble within an
+ * array, but not those of one reaching past its ends.  An interval's name is a reference sequence's stable
+ * name, or its last field after '#' or '|' (chr1 for CHM13#0#chr1).
  */
 
 typedef struct {
@@ -231,41 +236,25 @@ void mg_skip_destroy(mg_skip_t *sk)
 	free(sk);
 }
 
-typedef struct {
-	uint8_t *mark; // per segment: 0 indexed, 1 left out, 2 a reference segment that an interval cuts
-	int32_t *n_iv; // per stable name: number of intervals on it
-	uint64_t **iv; // per stable name: its intervals, as st<<32|en, sorted and merged
-} skip_mark_t;
-
 static int32_t uf_find(int32_t *p, int32_t x);
 
-static inline int32_t skip_first(const uint64_t *iv, int32_t n, int32_t pos) // the first interval ending after pos, or n
+void mg_skipm_destroy(mg_skipm_t *sm)
 {
-	int32_t l = 0, r = n;
-	while (l < r) {
-		int32_t m = (l + r) / 2;
-		if ((int32_t)(uint32_t)iv[m] <= pos) l = m + 1;
-		else r = m;
-	}
-	return l;
-}
-
-static void skip_mark_destroy(skip_mark_t *sm, const gfa_t *g)
-{
-	uint32_t i;
+	int32_t i;
 	if (sm == 0) return;
-	for (i = 0; i < g->n_sseq; ++i) free(sm->iv[i]);
+	for (i = 0; i < sm->n_sseq; ++i) free(sm->iv[i]);
 	free(sm->iv); free(sm->n_iv); free(sm->mark); free(sm);
 }
 
-static skip_mark_t *skip_mark_init(const gfa_t *g, const mg_skip_t *sk)
+mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk)
 {
-	skip_mark_t *sm;
+	mg_skipm_t *sm;
 	int32_t i, j, n_seg1 = 0, n_cut = 0, n_seg2 = 0, n_used = 0, *par;
 	int64_t t, len1 = 0, len2 = 0;
 	uint8_t *att, *used;
 
 	KCALLOC(0, sm, 1);
+	sm->n_sseq = g->n_sseq;
 	KCALLOC(0, sm->mark, g->n_seg);
 	KCALLOC(0, sm->n_iv, g->n_sseq);
 	KCALLOC(0, sm->iv, g->n_sseq);
@@ -298,7 +287,7 @@ static skip_mark_t *skip_mark_init(const gfa_t *g, const mg_skip_t *sk)
 		int32_t k, n;
 		if (s->rank != 0 || s->snid < 0 || sm->n_iv[s->snid] == 0) continue;
 		a = sm->iv[s->snid], n = sm->n_iv[s->snid];
-		k = skip_first(a, n, s->soff);
+		k = mg_skipm_first(a, n, s->soff);
 		if (k == n || (int64_t)(a[k]>>32) >= (int64_t)s->soff + s->len) continue;
 		if ((int64_t)(a[k]>>32) <= s->soff && (int64_t)(uint32_t)a[k] >= (int64_t)s->soff + s->len)
 			sm->mark[i] = 1, ++n_seg1, len1 += s->len;
@@ -327,7 +316,7 @@ static skip_mark_t *skip_mark_init(const gfa_t *g, const mg_skip_t *sk)
 			sm->mark[i] = 1, ++n_seg2, len2 += g->seg[i].len;
 	free(att); free(par);
 	if (mg_verbose >= 3)
-		fprintf(stderr, "[M::%s::%.3f*%.2f] %d of %d skip intervals on the reference: left out %d reference segments (%ld bp) and %d others (%ld bp), and cut %d\n",
+		fprintf(stderr, "[M::%s::%.3f*%.2f] %d of %d skip intervals on the reference: leaving out %d reference segments (%ld bp) and %d others (%ld bp), and cutting %d\n",
 				__func__, realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), n_used, sk->n, n_seg1, (long)len1, n_seg2, (long)len2, n_cut);
 	return sm;
 }
@@ -337,7 +326,6 @@ typedef struct {
 	int n_threads;
 	const int32_t *sel; // the segments to index, or all of them if n_sel < 0
 	int32_t n_sel;
-	const skip_mark_t *sm; // what --ggs-skip leaves out, if set
 	const mg_idx_t *fz; // the frozen part, whose counts occ includes
 	mg128_v *buf; // n_threads scratch arrays for mg_sketch()
 	mg128_v *tb;  // n_threads<<b arrays; thread t appends to tb[t<<b|bucket]
@@ -352,19 +340,9 @@ static void worker_sketch(void *data, long i, int tid)
 	const gfa_seg_t *seg = &s->gi->g->seg[sid];
 	mg128_v *a = &s->buf[tid], *tb = &s->tb[(size_t)tid << s->gi->b];
 	int mask = (1<<s->gi->b) - 1;
-	size_t j, k;
+	size_t j;
 	a->n = 0;
-	if (s->sm && s->sm->mark[sid] == 1) return;
 	mg_sketch(0, seg->seq, seg->len, s->gi->w, s->gi->k, sid, a);
-	if (s->sm && s->sm->mark[sid] == 2) { // keep the minimizers whose last base is outside every interval
-		const uint64_t *iv = s->sm->iv[seg->snid];
-		int32_t n_iv = s->sm->n_iv[seg->snid];
-		for (j = k = 0; j < a->n; ++j) {
-			int32_t pos = seg->soff + (int32_t)((uint32_t)a->a[j].y>>1), l = skip_first(iv, n_iv, pos);
-			if (l == n_iv || (int32_t)(iv[l]>>32) > pos) a->a[k++] = a->a[j];
-		}
-		a->n = k;
-	}
 	for (j = 0; j < a->n; ++j) {
 		mg128_v *p = &tb[a->a[j].x>>8&mask];
 		kv_push(mg128_t, 0, *p, a->a[j]);
@@ -431,11 +409,9 @@ int mg_gfa_overlap(const gfa_t *g)
 	return 0;
 }
 
-// index n_sel segments, sel[] (all segments if n_sel < 0), less what sk leaves out if set.  With fz, occ counts each
-// minimizer over both indices.
-static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads, int32_t n_sel, const int32_t *sel, const mg_idx_t *fz, const mg_skip_t *sk)
+// index n_sel segments, sel[] (all segments if n_sel < 0).  With fz, occ counts each minimizer over both indices.
+static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads, int32_t n_sel, const int32_t *sel, const mg_idx_t *fz)
 {
-	skip_mark_t *sm = 0;
 	mg_idx_t *gi;
 	idx_step_t s;
 	int i, j;
@@ -452,13 +428,11 @@ static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads,
 	if (n_threads < 1) n_threads = 1;
 	s.gi = gi, s.n_threads = n_threads;
 	s.sel = sel, s.n_sel = n_sel, s.fz = fz;
-	s.sm = sm = sk? skip_mark_init(g, sk) : 0;
 	KCALLOC(0, s.buf, n_threads);
 	KCALLOC(0, s.tb, (size_t)n_threads << gi->b);
 	KCALLOC(0, s.occ, n_threads);
 	KCALLOC(0, s.occ_fz, n_threads);
 	kt_for(n_threads, worker_sketch, &s, n_sel >= 0? n_sel : g->n_seg);
-	skip_mark_destroy(sm, g);
 	for (i = 0; i < n_threads; ++i) free(s.buf[i].a);
 	free(s.buf);
 	kt_for(n_threads, worker_post, &s, 1<<gi->b);
@@ -487,7 +461,7 @@ static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads,
 
 mg_idx_t *mg_index_core(gfa_t *g, int k, int w, int b, int n_threads)
 {
-	return mg_index_core_sel(g, k, w, b, n_threads, -1, 0, 0, 0);
+	return mg_index_core_sel(g, k, w, b, n_threads, -1, 0, 0);
 }
 
 static void worker_upper(void *data, long i, int tid)
@@ -507,9 +481,10 @@ static void mg_index_upper(gfa_t *g, int n_threads)
 	}
 }
 
-static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, int n_threads, mg_mapopt_t *mo, const char *func)
+static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo, const char *func)
 {
 	if (gi == 0) return 0;
+	if (io->skip) gi->sm = mg_skipm_init(g, io->skip);
 	gi->es = gfa_edseq_init(gi->g, n_threads);
 	gi->n_seg = g->n_seg;
 	if (mg_verbose >= 3)
@@ -522,7 +497,7 @@ static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, int n_threads, mg_mapop
 mg_idx_t *mg_index(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo)
 {
 	mg_index_upper(g, n_threads);
-	return mg_index_finish(mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, -1, 0, 0, io->skip), g, n_threads, mo, __func__);
+	return mg_index_finish(mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, -1, 0, 0), g, io, n_threads, mo, __func__);
 }
 
 /******************
@@ -599,7 +574,7 @@ mg_frz_t *mg_frz_init(gfa_t *g, const mg_idxopt_t *io, int n_threads)
 
 	if (fz->n > 0) {
 		mg_index_upper(g, n_threads);
-		fz->fi = mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, fz->n, fz->tab, 0, io->skip);
+		fz->fi = mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, fz->n, fz->tab, 0);
 		if (fz->fi == 0) {
 			mg_frz_destroy(fz);
 			return 0;
@@ -688,10 +663,10 @@ mg_idx_t *mg_index_frz(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt
 	for (i = 0; i < g->n_seg; ++i)
 		if (g->seg[i].frz <= 0) sel[n_sel++] = i;
 	assert(n_sel == g->n_seg - fz->n);
-	gi = mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, n_sel, sel, fz->fi, io->skip);
+	gi = mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, n_sel, sel, fz->fi);
 	free(sel);
 	if (gi) gi->fz = fz->fi;
-	return mg_index_finish(gi, g, n_threads, mo, __func__);
+	return mg_index_finish(gi, g, io, n_threads, mo, __func__);
 }
 
 // merge a minimizer's hits in the frozen part, fr[], with its other hits, r[], in position order

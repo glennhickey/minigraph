@@ -1142,7 +1142,7 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 			if (cnt == 0) cr = fr;
 			cnt += n_fr;
 		}
-		if (cnt != 1) continue;
+		if (cnt != 1 || (gi->sm && mg_skipm_hit(gi->sm, g, cr[0]))) continue; // not unique, or left out by --ggs-skip
 		seg = &g->seg[cr[0]>>32];
 		pos = (uint32_t)cr[0]>>1; // the k-mer's last base on the segment
 		strand = (cr[0] ^ mv.a[i].y) & 1;

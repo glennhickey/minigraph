@@ -397,8 +397,8 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --ggs-cut-seg NUM\n");
 		fprintf(fp_help, "                 query pieces: a cut is at least NUM bp from the ends of its graph segment [%d]\n", gpt.ggs_cut_seg);
 		fprintf(fp_help, "    --ggs-skip FILE\n");
-		fprintf(fp_help, "                 leave the reference intervals in BED FILE, such as centromeric satellite arrays, out of the\n");
-		fprintf(fp_help, "                 index: queries add no events inside them, nor are chained or aligned through them [none]\n");
+		fprintf(fp_help, "                 leave the reference intervals in BED FILE, such as centromeric satellite arrays, out of\n");
+		fprintf(fp_help, "                 mapping: queries add no events inside them, nor are chained or aligned through them [none]\n");
 		fprintf(fp_help, "  Input/output:\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -o FILE      output mappings to FILE [stdout]\n");

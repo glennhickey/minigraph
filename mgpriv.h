@@ -28,6 +28,36 @@
 
 #define MG_MAX_SHORT_K  15
 
+typedef struct mg_skipm_s { // what --ggs-skip leaves out, on one version of the graph: see mg_skipm_init()
+	uint8_t *mark; // per segment: 0 kept, 1 left out, 2 a reference segment that an interval cuts
+	int32_t n_sseq;
+	int32_t *n_iv; // per stable name: number of intervals on it
+	uint64_t **iv; // per stable name: its intervals, as st<<32|en, sorted and merged
+} mg_skipm_t;
+
+static inline int32_t mg_skipm_first(const uint64_t *iv, int32_t n, int32_t pos) // the first interval ending after pos, or n
+{
+	int32_t l = 0, r = n;
+	while (l < r) {
+		int32_t m = (l + r) / 2;
+		if ((int32_t)(uint32_t)iv[m] <= pos) l = m + 1;
+		else r = m;
+	}
+	return l;
+}
+
+static inline int mg_skipm_hit(const mg_skipm_t *sm, const gfa_t *g, uint64_t r) // is index hit r (segment<<32 | pos<<1 | strand) left out?
+{
+	const gfa_seg_t *s;
+	int32_t pos, l, n;
+	if (sm->mark[r>>32] != 2) return sm->mark[r>>32];
+	s = &g->seg[r>>32];
+	pos = s->soff + (int32_t)((uint32_t)r>>1); // the minimizer's last base
+	n = sm->n_iv[s->snid];
+	l = mg_skipm_first(sm->iv[s->snid], n, pos);
+	return l < n && (int32_t)(sm->iv[s->snid][l]>>32) <= pos;
+}
+
 #ifndef KSTRING_T
 #define KSTRING_T kstring_t
 typedef struct __kstring_t {
@@ -122,6 +152,9 @@ void mg_shortest_k_replay(void *km, int32_t n_dst, mg_path_dst_t *dst, int32_t m
 int32_t mg_gchain1_dp(void *km, const gfa_t *g, int32_t *n_lc_, mg_lchain_t *lc, int32_t qlen, int32_t max_dist_g, int32_t max_dist_q, int32_t bw, int32_t max_skip,
 					  int32_t ref_bonus, float chn_pen_gap, float chn_pen_skip, float mask_level, int32_t max_del, float del_cap, const mg128_t *an, uint64_t **u_,
 					  const mg_gc_rescue_t *rescue, int n_threads);
+mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk);
+void mg_skipm_destroy(mg_skipm_t *sm);
+
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
 							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int32_t n_seg, const char *qseq, int n_threads);

@@ -48,12 +48,12 @@ typedef struct { size_t n, m; mg128_t *a; } mg128_v;
 typedef struct { int32_t n, m; uint32_t *a; } mg32_v;
 typedef struct { int32_t n, m; uint64_t *a; } mg64_v;
 
-typedef struct mg_skip_s mg_skip_t; // reference intervals graph generation leaves out of the index (--ggs-skip)
+typedef struct mg_skip_s mg_skip_t; // reference intervals graph generation leaves out of mapping (--ggs-skip)
 
 typedef struct {
 	int w, k;
 	int bucket_bits;
-	const mg_skip_t *skip; // if set, mg_index() leaves these reference intervals out (see mg_skip_read())
+	const mg_skip_t *skip; // if set, the index's hits in these reference intervals are not used (see mg_skip_read())
 } mg_idxopt_t;
 
 typedef struct {
@@ -126,6 +126,7 @@ typedef struct mg_idx_s {
 	// graph generation: the segments graph generation has not touched are indexed once, in *fz (see
 	// mg_frz_init()); B indexes the rest, and occ counts both together
 	const struct mg_idx_s *fz;
+	struct mg_skipm_s *sm; // --ggs-skip: which of the hits of this index and of *fz mapping leaves out; owned
 } mg_idx_t;
 
 typedef struct {
