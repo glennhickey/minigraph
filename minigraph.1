@@ -343,6 +343,26 @@ value]. Raising it lets two chains share a duplicated breakpoint region. Linear
 chaining and the primary/secondary decision still use
 .BR -M .
 .TP
+.B --gc-rescue
+Keep the linear chains that graph chaining loses although they overlap no
+primary chain on the query [off]. A linear chain is lost in two ways. Its best
+link can cost more than the chain scores, as across a long deletion, and the
+piece left when the chain is taken from its predecessor is dropped. Or it is
+linked to another linear chain across stronger chains, as the two flanks of a
+rearrangement are, and the resulting chain spans those chains on the query, so
+it is secondary to them and filtered. With this option, a run of consecutive
+linear chains from either source becomes a chain of its own if its span on the
+query overlaps no primary chain's span and it passes the
+.B -n
+and
+.B -m
+filters for a graph chain. A chain to be filtered is only split this way if none
+of its linear chains overlaps a primary chain's span: otherwise it is a
+competing alignment of that chain's sequence and is left as it is. Nothing
+inside the span of a primary chain is taken, so sequence that a chain inserts
+stays inserted. The lost chains are usually
+short flanks next to a contig end or between two rearrangements.
+.TP
 .B --ggs-self-ovlp
 With
 .BR -c ,
