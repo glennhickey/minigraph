@@ -181,9 +181,13 @@ void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins0, int32_t n_ctg, 
 		}
 		// finish the last segment
 		t->len = s->len - off;
-		GFA_MALLOC(t->seq, t->len + 1);
-		memcpy(t->seq, &s->seq[off], t->len);
-		t->seq[t->len] = 0;
+		if (off == 0) { // the segment is left whole: it takes the sequence over rather than a copy of it
+			t->seq = s->seq, s->seq = 0;
+		} else {
+			GFA_MALLOC(t->seq, t->len + 1);
+			memcpy(t->seq, &s->seq[off], t->len);
+			t->seq[t->len] = 0;
+		}
 		++k;
 		oldcnt[j] = (uint64_t)k0 << 32 | (k - k0);
 		{ // a segment left whole keeps its frz tag; the pieces of a split one are new
