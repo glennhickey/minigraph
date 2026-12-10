@@ -331,32 +331,209 @@ mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk)
 	return sm;
 }
 
+/*
+ * Passes over segment sequences are done in chunks of at most SEG_CHUNK bp, so that a long segment (a whole
+ * chromosome of the reference) is not left to one thread.
+ */
+#ifndef SEG_CHUNK
+#define SEG_CHUNK 0x100000
+#endif
+
+typedef struct {
+	gfa_t *g;
+	gfa_edseq_t *es;
+	uint64_t *ck; // segment<<32 | chunk number
+} seg_chunk_t;
+
+static int64_t seg_chunks(const gfa_t *g, int32_t n, const int32_t *seg, uint64_t **ck_) // the chunks of segments seg[0..n)
+{
+	int64_t m = 0, k = 0;
+	int32_t i;
+	uint64_t *ck;
+	for (i = 0; i < n; ++i)
+		m += (g->seg[seg[i]].len + SEG_CHUNK - 1) / SEG_CHUNK;
+	KMALLOC(0, ck, m + 1);
+	for (i = 0; i < n; ++i) {
+		uint32_t c, n_ck = (g->seg[seg[i]].len + SEG_CHUNK - 1) / SEG_CHUNK;
+		for (c = 0; c < n_ck; ++c)
+			ck[k++] = (uint64_t)seg[i] << 32 | c;
+	}
+	*ck_ = ck;
+	return m;
+}
+
+static int32_t *seg_all(const gfa_t *g) // 0, 1, ..., n_seg-1
+{
+	int32_t i, *a;
+	KMALLOC(0, a, g->n_seg + 1);
+	for (i = 0; i < (int32_t)g->n_seg; ++i) a[i] = i;
+	return a;
+}
+
+/*
+ * mg_sketch() of the part of a sequence, from st to en, that a long sequence is cut into to sketch it in parallel.
+ * mg_sketch() keeps the last w k-mers and their minimum: it writes a minimizer out within w steps of its k-mer's last
+ * base, and what it writes out at a step depends only on the w+k-1 bases before it and on whether an ambiguous base
+ * is among them, as long as no k-mer is its own reverse complement (mg_sketch() skips those, without moving on), which
+ * an odd k rules out.  So the minimizers whose k-mers end in [st,en) are those mg_sketch() writes out over the bases
+ * from st-w-k-SKETCH_PAD to en+w, kept by position: each part gets exactly the minimizers mg_sketch() of the whole
+ * sequence writes out at those positions, the same number of times.  Only the order may differ, from part to part.
+ * tmp is scratch space; the minimizers are appended to p, with rid and positions on the whole sequence.
+ */
+#define SKETCH_PAD 64
+
+void mg_sketch_part(void *km, const char *str, int64_t len, int w, int k, uint32_t rid, int64_t st, int64_t en, mg128_v *p, mg128_v *tmp)
+{
+	int64_t c0, c1;
+	size_t j;
+	if (st <= 0 && en >= len) {
+		mg_sketch(km, str, len, w, k, rid, p);
+		return;
+	}
+	assert(k & 1);
+	c0 = st - w - k - SKETCH_PAD;
+	if (c0 < 0) c0 = 0;
+	c1 = en + w;
+	if (c1 > len) c1 = len;
+	tmp->n = 0;
+	mg_sketch(km, str + c0, c1 - c0, w, k, rid, tmp);
+	kv_resize(mg128_t, km, *p, p->n + tmp->n); // once: growing p as it fills takes long with many threads
+	for (j = 0; j < tmp->n; ++j) {
+		int64_t pos = c0 + ((uint32_t)tmp->a[j].y >> 1);
+		if (pos >= st && pos < en) {
+			mg128_t m = tmp->a[j];
+			m.y = (uint64_t)rid << 32 | (uint64_t)pos << 1 | (m.y & 1);
+			kv_push(mg128_t, km, *p, m);
+		}
+	}
+}
+
+typedef struct { // a piece of the sequence to index, sketched by one task
+	int32_t j0, j1;  // segments sel[j0..j1)
+	int32_t part;    // if >= 0, only part 'part', of SEG_CHUNK bp, of sel[j0], which is longer than that
+} idx_chunk_t;
+
+// Cut segments sel[0..n) into chunks: runs of consecutive segments of SEG_CHUNK bp or less in total, and the parts
+// of a longer segment, or, if !split, that segment whole.
+static int64_t idx_chunks(const gfa_t *g, int32_t n, const int32_t *sel, int split, idx_chunk_t **ck_)
+{
+	int64_t m = 0, len = 0;
+	int32_t i, j0 = 0;
+	idx_chunk_t *ck = 0;
+	size_t cap = 0;
+	for (i = 0; i <= n; ++i) {
+		int64_t l = i < n? g->seg[sel[i]].len : 0;
+		if (i > j0 && (i == n || l > SEG_CHUNK || len + l > SEG_CHUNK)) { // close the run sel[j0..i)
+			if ((size_t)m == cap) KEXPAND(0, ck, cap);
+			ck[m].j0 = j0, ck[m].j1 = i, ck[m].part = -1, ++m;
+			j0 = i, len = 0;
+		}
+		if (i == n) break;
+		if (l > SEG_CHUNK && split) {
+			int32_t c, n_part = (l + SEG_CHUNK - 1) / SEG_CHUNK;
+			for (c = 0; c < n_part; ++c) {
+				if ((size_t)m == cap) KEXPAND(0, ck, cap);
+				ck[m].j0 = i, ck[m].j1 = i + 1, ck[m].part = c, ++m;
+			}
+			j0 = i + 1;
+		} else len += l;
+	}
+	*ck_ = ck;
+	return m;
+}
+
 typedef struct {
 	mg_idx_t *gi;
 	int n_threads;
-	const int32_t *sel; // the segments to index, or all of them if n_sel < 0
-	int32_t n_sel;
+	const int32_t *sel;
+	int64_t n_ck;
+	idx_chunk_t *ck;    // the chunks of sequence to sketch, one per task
 	const mg_idx_t *fz; // the frozen part, whose counts occ includes
-	mg128_v *buf; // n_threads scratch arrays for mg_sketch()
-	mg128_v *tb;  // n_threads<<b arrays; thread t appends to tb[t<<b|bucket]
-	mg64_v *occ;  // n_threads occurrence histograms
-	mg64_v *occ_fz; // n_threads histograms of the frozen counts that occ moves up, for the minimizers in both parts
+	mg128_v *buf;       // 2*n_threads scratch arrays for mg_sketch_part()
+	mg128_t **ca;       // n_ck arrays: chunk c's minimizers, grouped by bucket
+	uint32_t *co;       // chunk c's minimizers in bucket i are ca[c][co[c*(2^b+1)+i] .. co[c*(2^b+1)+i+1]), while sketching
+	uint32_t *cb;       // then the same, by bucket: ca[c][cb[i*n_ck+c] .. cb[(i+1)*n_ck+c])
+	mg64_v *occ;        // n_threads occurrence histograms
+	mg64_v *occ_fz;     // n_threads histograms of the frozen counts that occ moves up, for the minimizers in both parts
 } idx_step_t;
 
+// Each chunk's minimizers go into one array of their own, grouped by bucket; growing an array per bucket and thread
+// instead takes many times longer, all threads together, than the sketching.
 static void worker_sketch(void *data, long i, int tid)
 {
 	idx_step_t *s = (idx_step_t*)data;
-	int32_t sid = s->n_sel >= 0? s->sel[i] : i;
-	const gfa_seg_t *seg = &s->gi->g->seg[sid];
-	mg128_v *a = &s->buf[tid], *tb = &s->tb[(size_t)tid << s->gi->b];
-	int mask = (1<<s->gi->b) - 1;
-	size_t j;
+	const idx_chunk_t *c = &s->ck[i];
+	mg128_v *a = &s->buf[tid<<1];
+	uint32_t j, nb = 1U << s->gi->b, mask = nb - 1, *co = &s->co[(size_t)i * (nb + 1)];
+	size_t l;
+	mg128_t *ca;
 	a->n = 0;
-	mg_sketch(0, seg->seq, seg->len, s->gi->w, s->gi->k, sid, a);
-	for (j = 0; j < a->n; ++j) {
-		mg128_v *p = &tb[a->a[j].x>>8&mask];
-		kv_push(mg128_t, 0, *p, a->a[j]);
+	if (c->part >= 0) { // see mg_sketch_part()
+		int32_t sid = s->sel[c->j0];
+		const gfa_seg_t *seg = &s->gi->g->seg[sid];
+		int64_t st = (int64_t)c->part * SEG_CHUNK, en = st + SEG_CHUNK < seg->len? st + SEG_CHUNK : seg->len;
+		mg_sketch_part(0, seg->seq, seg->len, s->gi->w, s->gi->k, sid, st, en, a, &s->buf[tid<<1|1]);
+	} else {
+		for (j = c->j0; j < c->j1; ++j) {
+			int32_t sid = s->sel[j];
+			mg_sketch(0, s->gi->g->seg[sid].seq, s->gi->g->seg[sid].len, s->gi->w, s->gi->k, sid, a);
+		}
 	}
+	if (a->n == 0) return;
+	for (l = 0; l < a->n; ++l) ++co[(a->a[l].x>>8 & mask) + 1];
+	for (j = 0; j < nb; ++j) co[j + 1] += co[j];
+	KMALLOC(0, ca, a->n);
+	for (l = 0; l < a->n; ++l) { // co[b] is the next place for bucket b
+		uint32_t b = a->a[l].x>>8 & mask;
+		ca[co[b]++] = a->a[l];
+	}
+	for (j = nb; j > 0; --j) co[j] = co[j - 1]; // back to bucket starts
+	co[0] = 0;
+	s->ca[i] = ca;
+}
+
+#define IDX_TR_BLK 64
+
+static void worker_transpose(void *data, long i, int tid) // co to cb, for buckets [i*IDX_TR_BLK, (i+1)*IDX_TR_BLK)
+{
+	idx_step_t *s = (idx_step_t*)data;
+	size_t nb1 = (1U << s->gi->b) + 1, b, b0 = (size_t)i * IDX_TR_BLK, b1 = b0 + IDX_TR_BLK < nb1? b0 + IDX_TR_BLK : nb1;
+	int64_t c;
+	for (c = 0; c < s->n_ck; ++c)
+		for (b = b0; b < b1; ++b)
+			s->cb[b * s->n_ck + c] = s->co[c * nb1 + b];
+}
+
+// Bucket i's minimizers, from all chunks; returns their number, and the array in *a_ (NULL if none)
+static size_t idx_gather(const idx_step_t *s, long i, mg128_t **a_)
+{
+	size_t tot = 0, n;
+	const uint32_t *st = &s->cb[(size_t)i * s->n_ck], *en = st + s->n_ck;
+	int64_t c;
+	mg128_t *a = 0;
+	for (c = 0; c < s->n_ck; ++c)
+		tot += en[c] - st[c];
+	if (tot > 0) {
+		KMALLOC(0, a, tot);
+		for (c = 0, tot = 0; c < s->n_ck; ++c) {
+			if ((n = en[c] - st[c]) > 0) memcpy(&a[tot], &s->ca[c][st[c]], n * sizeof(mg128_t));
+			tot += n;
+		}
+	}
+	*a_ = a;
+	return tot;
+}
+
+static void worker_free_chunk(void *data, long i, int tid)
+{
+	idx_step_t *s = (idx_step_t*)data;
+	free(s->ca[i]);
+}
+
+static void idx_sketch_free(idx_step_t *s) // after idx_gather() of every bucket
+{
+	kt_for(s->n_threads, worker_free_chunk, s, s->n_ck);
+	free(s->ca); free(s->cb); free(s->ck);
 }
 
 static inline void occ_add(mg64_v *occ, size_t n, uint64_t d) // occ->a[n] += d; d may be (uint64_t)-1, to take one off
@@ -421,23 +598,9 @@ static void worker_post(void *data, long i, int tid)
 	mg_idx_bucket_t *b = &s->gi->B[i];
 	mg64_v *occ = &s->occ[tid];
 	const mg_idx_bucket_t *fb = s->fz? &s->fz->B[i] : 0;
-	size_t j, n, tot = 0;
-	int t;
-	for (t = 0; t < s->n_threads; ++t) // gather the pieces of bucket i from all threads
-		tot += s->tb[(size_t)t << s->gi->b | i].n;
-	if (tot == 0) return;
-	if (s->n_threads == 1) {
-		b->a = s->tb[i], s->tb[i].a = 0;
-	} else {
-		KMALLOC(0, b->a.a, tot);
-		for (t = 0, b->a.n = 0; t < s->n_threads; ++t) {
-			mg128_v *p = &s->tb[(size_t)t << s->gi->b | i];
-			if (p->n > 0) memcpy(&b->a.a[b->a.n], p->a, p->n * sizeof(mg128_t));
-			b->a.n += p->n;
-			kfree(0, p->a);
-			p->a = 0;
-		}
-	}
+	size_t j, n;
+	b->a.n = b->a.m = idx_gather(s, i, &b->a.a);
+	if (b->a.n == 0) return;
 	b->h = (idxhash_t*)mg_idx_a2h(0, b->a.n, b->a.a, s->gi->b, &b->p, &b->n);
 	for (j = 1, n = 1; j <= b->a.n; ++j) { // b->a is sorted by minimizer now; count occurrences
 		int nf = 0;
@@ -463,16 +626,24 @@ int mg_gfa_overlap(const gfa_t *g)
 	return 0;
 }
 
-// sketch n_sel segments, sel[] (all segments if n_sel < 0): thread t puts its minimizers of bucket i in s->tb[t<<b|i]
+// sketch n_sel segments, sel[] (sel is kept: all segments, with s->sel from seg_all(), if NULL), a long one in parts
+// (mg_sketch_part(); whole with an even k); idx_gather() then collects each bucket's minimizers
 static void idx_sketch(idx_step_t *s, int32_t n_sel, const int32_t *sel)
 {
 	int i;
-	s->sel = sel, s->n_sel = n_sel;
-	KCALLOC(0, s->buf, s->n_threads);
-	KCALLOC(0, s->tb, (size_t)s->n_threads << s->gi->b);
-	kt_for(s->n_threads, worker_sketch, s, n_sel >= 0? n_sel : s->gi->g->n_seg);
-	for (i = 0; i < s->n_threads; ++i) free(s->buf[i].a);
+	size_t nb1 = (1U << s->gi->b) + 1;
+	s->sel = sel;
+	s->n_ck = idx_chunks(s->gi->g, n_sel, sel, s->gi->k & 1, &s->ck);
+	KCALLOC(0, s->ca, s->n_ck + 1);
+	KCALLOC(0, s->co, s->n_ck * nb1 + 1);
+	KCALLOC(0, s->buf, 2 * s->n_threads);
+	kt_for(s->n_threads, worker_sketch, s, s->n_ck);
+	for (i = 0; i < 2 * s->n_threads; ++i) free(s->buf[i].a);
 	free(s->buf);
+	KMALLOC(0, s->cb, s->n_ck * nb1 + 1);
+	kt_for(s->n_threads, worker_transpose, s, (nb1 + IDX_TR_BLK - 1) / IDX_TR_BLK);
+	free(s->co);
+	s->co = 0;
 }
 
 // index n_sel segments, sel[] (all segments if n_sel < 0).  With fz, occ counts each minimizer over both indices.
@@ -483,6 +654,7 @@ static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads,
 	mg_idx_t *gi;
 	idx_step_t s;
 	mg64_v nf = {0,0,0}, both = {0,0,0};
+	int32_t *all = 0;
 
 	if (mg_gfa_overlap(g)) {
 		if (mg_verbose >= 1)
@@ -495,11 +667,13 @@ static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads,
 
 	if (n_threads < 1) n_threads = 1;
 	s.gi = gi, s.n_threads = n_threads, s.fz = fz;
+	if (n_sel < 0) all = seg_all(g), n_sel = g->n_seg, sel = all;
 	idx_sketch(&s, n_sel, sel);
 	KCALLOC(0, s.occ, n_threads);
 	KCALLOC(0, s.occ_fz, n_threads);
 	kt_for(n_threads, worker_post, &s, 1<<gi->b);
-	free(s.tb);
+	idx_sketch_free(&s);
+	free(all);
 	occ_sum(n_threads, s.occ, &nf); // merge the per-thread histograms
 	occ_sum(n_threads, s.occ_fz, &both);
 	free(s.occ); free(s.occ_fz);
@@ -514,43 +688,6 @@ static mg_idx_t *mg_index_core_sel(gfa_t *g, int k, int w, int b, int n_threads,
 mg_idx_t *mg_index_core(gfa_t *g, int k, int w, int b, int n_threads)
 {
 	return mg_index_core_sel(g, k, w, b, n_threads, -1, 0, 0, 0, 0);
-}
-
-/*
- * Passes over segment sequences are done in chunks of at most SEG_CHUNK bp, so that a long segment (a whole
- * chromosome of the reference) is not left to one thread.
- */
-#define SEG_CHUNK 0x100000
-
-typedef struct {
-	gfa_t *g;
-	gfa_edseq_t *es;
-	uint64_t *ck; // segment<<32 | chunk number
-} seg_chunk_t;
-
-static int64_t seg_chunks(const gfa_t *g, int32_t n, const int32_t *seg, uint64_t **ck_) // the chunks of segments seg[0..n)
-{
-	int64_t m = 0, k = 0;
-	int32_t i;
-	uint64_t *ck;
-	for (i = 0; i < n; ++i)
-		m += (g->seg[seg[i]].len + SEG_CHUNK - 1) / SEG_CHUNK;
-	KMALLOC(0, ck, m + 1);
-	for (i = 0; i < n; ++i) {
-		uint32_t c, n_ck = (g->seg[seg[i]].len + SEG_CHUNK - 1) / SEG_CHUNK;
-		for (c = 0; c < n_ck; ++c)
-			ck[k++] = (uint64_t)seg[i] << 32 | c;
-	}
-	*ck_ = ck;
-	return m;
-}
-
-static int32_t *seg_all(const gfa_t *g) // 0, 1, ..., n_seg-1
-{
-	int32_t i, *a;
-	KMALLOC(0, a, g->n_seg + 1);
-	for (i = 0; i < (int32_t)g->n_seg; ++i) a[i] = i;
-	return a;
 }
 
 static void worker_upper(void *data, long i, int tid)
@@ -808,7 +945,7 @@ void mg_frz_destroy(mg_frz_t *fz)
  * minimizer, in the same order, and occ_nf and occ_both are updated for each minimizer whose count changes.
  */
 typedef struct {
-	idx_step_t s;            // s.gi, the index updated; s.fz, the frozen part; s.tb, the new segments' minimizers
+	idx_step_t s;            // s.gi, the index updated; s.fz, the frozen part; and the new segments' minimizers
 	const int32_t *old2new;
 	mg64_v *d_nf, *d_both;   // n_threads changes to occ_nf and occ_both, in two's complement
 } idx_upd_t;
@@ -838,7 +975,7 @@ static void worker_update(void *data, long i, int tid)
 	mg_idx_bucket_t *b = &s->gi->B[i];
 	const mg_idx_bucket_t *fb = s->fz? &s->fz->B[i] : 0;
 	idxhash_t *h = (idxhash_t*)b->h;
-	int bb = s->gi->b, t;
+	int bb = s->gi->b;
 	size_t tot = 0, j, j0, n_grp = 0, n_fnd = 0, n_new = 0, n_del = 0, f;
 	mg128_t *a = 0;
 	uint64_t *fnd = 0, *del = 0, *np;
@@ -846,18 +983,9 @@ static void worker_update(void *data, long i, int tid)
 	khint_t k;
 
 	// the new segments' minimizers in this bucket, sorted
-	for (t = 0; t < s->n_threads; ++t)
-		tot += s->tb[(size_t)t << bb | i].n;
+	tot = idx_gather(s, i, &a);
 	if (tot == 0 && h == 0) return;
 	if (tot > 0) {
-		KMALLOC(0, a, tot);
-		for (t = 0, tot = 0; t < s->n_threads; ++t) {
-			mg128_v *p = &s->tb[(size_t)t << bb | i];
-			if (p->n > 0) memcpy(&a[tot], p->a, p->n * sizeof(mg128_t));
-			tot += p->n;
-			kfree(0, p->a);
-			p->a = 0;
-		}
 		qsort(a, tot, sizeof(mg128_t), mg128_xy_cmp);
 		// one group per minimizer: found in the hash (fnd: slot<<32 | group) or new (nw)
 		KMALLOC(0, gst, tot + 1);
@@ -985,7 +1113,7 @@ static void idx_update(mg_frz_t *fz, gfa_t *g, const int32_t *old2new, int n_thr
 	KCALLOC(0, u.d_nf, n_threads);
 	KCALLOC(0, u.d_both, n_threads);
 	kt_for(n_threads, worker_update, &u, 1L<<gi->b);
-	free(u.s.tb);
+	idx_sketch_free(&u.s);
 	for (t = 0; t < n_threads; ++t) {
 		size_t c;
 		for (c = 0; c < u.d_nf[t].n; ++c)
