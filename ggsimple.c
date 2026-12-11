@@ -109,7 +109,14 @@ int32_t mg_gc_index(void *km, int min_mapq, int min_map_len, int min_depth_len, 
  * Graph augmentation *
  **********************/
 
-void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs)
+static void gg_map_init(const gfa_t *g, int32_t *old2new) // the segment map if the graph is left unchanged
+{
+	int32_t j;
+	if (old2new)
+		for (j = 0; j < (int32_t)g->n_seg; ++j) old2new[j] = j;
+}
+
+void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, int32_t *old2new)
 {
 	int32_t t, i, j, *soff, *qoff, max_acnt, *sc, m_ovlp = 0, *ovlp = 0, n_ins, m_ins, n_inv;
 	int32_t l_pseq, m_pseq;
@@ -119,6 +126,7 @@ void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const
 	gfa_ins_t *ins;
 	char *pseq;
 
+	gg_map_init(g, old2new);
 	max_acnt = mg_gc_index(km, opt->min_mapq, opt->min_map_len, opt->min_depth_len, g, n_seq, gcs, &a_dens, &soff, &qoff, &sintv, &qintv);
 	if (max_acnt == 0) return;
 
@@ -303,7 +311,7 @@ void mg_ggsimple(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const
 		for (i = 0; i < n_seq; ++i)
 			names[i] = seq[i].name, seqs[i] = seq[i].seq;
 		n_ins = gfa_ins_filter(g, n_ins, ins);
-		gfa_augment(g, n_ins, ins, n_seq, (const char*const*)names, (const char*const*)seqs);
+		gfa_augment(g, n_ins, ins, n_seq, (const char*const*)names, (const char*const*)seqs, old2new);
 		kfree(km, ins);
 		kfree(km, names);
 		kfree(km, seqs);
@@ -767,7 +775,8 @@ static int gg_skip_end(const mg_skipm_t *sm, const gfa_t *g, uint32_t v, int32_t
 	return mg_skipm_hit(sm, g, (uint64_t)(v>>1)<<32 | (uint32_t)off<<1);
 }
 
-void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc, const mg_skipm_t *sm)
+void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc, const mg_skipm_t *sm,
+					   int32_t *old2new)
 {
 	int32_t t, i, *soff = 0, *qoff = 0, max_acnt, m_ovlp = 0, *ovlp = 0, n_ins = 0, m_ins, n_inv, n_end = 0, n_sup = 0, n_skip = 0;
 	int32_t l_pseq, m_pseq;
@@ -776,6 +785,7 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 	gfa_ins_t *ins;
 	char *pseq;
 
+	gg_map_init(g, old2new);
 	m_ins = n_ins = 0, ins = 0;
 	if (opt->flag & MG_G_ENDS) // before indexing, so that the chains they suppress are left out of the index
 		n_end = gg_end_events(km, opt, g, n_seq, seq, gcs, pc, &ins, &n_ins, &m_ins, &n_sup);
@@ -968,7 +978,7 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 				names[i] = seq[i].name, seqs[i] = seq[i].seq;
 		}
 		n_ins = gfa_ins_filter(g, n_ins, ins);
-		gfa_augment(g, n_ins, ins, n_ctg, (const char*const*)names, (const char*const*)seqs);
+		gfa_augment(g, n_ins, ins, n_ctg, (const char*const*)names, (const char*const*)seqs, old2new);
 		kfree(km, ins);
 		kfree(km, names);
 		kfree(km, seqs);
@@ -1015,14 +1025,31 @@ typedef struct {
 typedef struct {
 	int32_t ctg, tgt, rad; // contig, target position, search radius
 	int32_t cut, n_ok;     // the cut chosen (the start of its anchor's k-mer), or -1; the number of passing anchors
+	int32_t rs, re;        // the stretch of the contig searched
+	int32_t p0, n_part;    // its parts, sketched apart: qp_shared_t::pmv[p0..p0+n_part)
+	mg128_v mv;            // its minimizers
+	qp_anc_t *a;           // the anchor of each, if it is one (q >= 0)
 } qp_task_t;
 
 typedef struct {
 	const mg_idx_t *gi;
 	const mg_ggopt_t *opt;
 	const mg_bseq1_t *seq;
+	int32_t n_task;
 	qp_task_t *task;
+	uint64_t *part; // sketching tasks: task<<32 | part
+	mg128_v *pmv;   // the minimizers of each part
+	mg128_v *tmp;   // n_threads scratch arrays for mg_sketch_part()
+	int64_t *off;   // the targets' minimizers, all together: target j's are [off[j], off[j+1])
+	int32_t n_rng;  // ranges of those, for qp_count() and qp_place()
+	int64_t *rpos;  // n_rng<<b: the number of minimizers of range r in bucket i, then where it puts the next in ord
+	int64_t *bst;   // where the minimizers of each bucket start in ord, and the end of the last
+	mg128_t *ord;   // all minimizers, by bucket: x as in mg_sketch(), y = target<<32 | index
 } qp_shared_t;
+
+#define QP_PART 0x40000 // bp per sketching task, with an odd k (see mg_sketch_part())
+#define QP_GRP  16      // buckets per lookup task
+#define QP_PF   16      // lookups started ahead
 
 // For anchors a[i] with ok[i] set, clear ok[i] unless, over [a[i].q-W, a[i].q+W]: no gap between consecutive anchors,
 // nor between a window end and the anchor next to it, is longer than G; and, if strict, every anchor has a[i]'s key
@@ -1126,46 +1153,123 @@ static int qp_anc_cmp(const void *a_, const void *b_)
 	return a->q < b->q? -1 : a->q > b->q? 1 : 0;
 }
 
-static void qp_scan(void *data, long j, int tid) // kt_for() callback: one target
+// The search for cuts runs in steps, each in parallel: qp_sketch() sketches the stretch searched around each target,
+// in parts of QP_PART bp that qp_join() puts together; qp_count() and qp_place() sort all minimizers by the index
+// bucket they fall in, and qp_look() finds which are graph-unique anchors, a few buckets at a time: a lookup is a
+// cache and TLB miss in tables of several GB, and in the order of the contig most of the time goes to page walks;
+// then qp_scan() chooses each target's cut from its anchors.  The parts give the minimizers of the stretch sketched
+// whole, though not always in the same order across parts; qp_scan() sorts the anchors, which are the same for the
+// same position.
+static void qp_sketch(void *data, long i, int tid) // kt_for() callback: one part of a target's stretch
+{
+	qp_shared_t *s = (qp_shared_t*)data;
+	const qp_task_t *t = &s->task[s->part[i]>>32];
+	const mg_bseq1_t *sq = &s->seq[t->ctg];
+	int32_t c = (uint32_t)s->part[i], len = t->re - t->rs;
+	int64_t st = (int64_t)c * QP_PART, en = st + QP_PART < len? st + QP_PART : len;
+	mg128_v *mv = &s->pmv[t->p0 + c];
+	if (s->gi->k & 1) mg_sketch_part(0, sq->seq + t->rs, len, s->gi->w, s->gi->k, 0, st, en, mv, &s->tmp[tid]);
+	else mg_sketch(0, sq->seq + t->rs, len, s->gi->w, s->gi->k, 0, mv); // in one part
+}
+
+static void qp_join(void *data, long j, int tid) // kt_for() callback: one target
 {
 	qp_shared_t *s = (qp_shared_t*)data;
 	qp_task_t *t = &s->task[j];
+	int32_t c;
+	size_t n = 0;
+	for (c = 0; c < t->n_part; ++c) n += s->pmv[t->p0 + c].n;
+	t->mv.n = t->mv.m = n;
+	KMALLOC(0, t->mv.a, n);
+	for (c = 0, n = 0; c < t->n_part; ++c) {
+		mg128_v *mv = &s->pmv[t->p0 + c];
+		if (mv->n > 0) memcpy(&t->mv.a[n], mv->a, mv->n * sizeof(mg128_t));
+		n += mv->n;
+		free(mv->a);
+	}
+	KMALLOC(0, t->a, t->mv.n);
+}
+
+static int32_t qp_range(const qp_shared_t *s, long r, int64_t *st, int64_t *en) // range r of all minimizers; returns the target of the first
+{
+	int64_t N = s->off[s->n_task];
+	int32_t lo = 0, hi = s->n_task;
+	*st = N * r / s->n_rng, *en = N * (r + 1) / s->n_rng;
+	while (lo < hi) { // the first target that ends after *st
+		int32_t mid = (lo + hi) / 2;
+		if (s->off[mid + 1] <= *st) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+static void qp_count(void *data, long r, int tid) // kt_for() callback: one range
+{
+	qp_shared_t *s = (qp_shared_t*)data;
+	int64_t k, st, en, *cnt = &s->rpos[(size_t)r << s->gi->b];
+	uint32_t mask = (1U << s->gi->b) - 1;
+	int32_t j = qp_range(s, r, &st, &en);
+	for (k = st; k < en; ++k) {
+		while (k >= s->off[j + 1]) ++j;
+		++cnt[s->task[j].mv.a[k - s->off[j]].x>>8 & mask];
+	}
+}
+
+static void qp_place(void *data, long r, int tid) // kt_for() callback: one range
+{
+	qp_shared_t *s = (qp_shared_t*)data;
+	int64_t k, st, en, *pos = &s->rpos[(size_t)r << s->gi->b];
+	uint32_t mask = (1U << s->gi->b) - 1;
+	int32_t j = qp_range(s, r, &st, &en);
+	for (k = st; k < en; ++k) {
+		const mg128_t *m;
+		mg128_t *o;
+		while (k >= s->off[j + 1]) ++j;
+		m = &s->task[j].mv.a[k - s->off[j]];
+		o = &s->ord[pos[m->x>>8 & mask]++];
+		o->x = m->x, o->y = (uint64_t)j << 32 | (k - s->off[j]);
+	}
+}
+
+static void qp_look(void *data, long b, int tid) // kt_for() callback: the minimizers of QP_GRP buckets
+{
+	qp_shared_t *s = (qp_shared_t*)data;
 	const mg_ggopt_t *opt = s->opt;
 	const mg_idx_t *gi = s->gi;
 	const gfa_t *g = gi->g;
-	const mg_bseq1_t *sq = &s->seq[t->ctg];
-	int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_reach > W? opt->ggs_cut_reach : W, rs, re, i, n, best = -1, sorted = 1;
-	int32_t *buf;
-	uint8_t *ok;
-	qp_anc_t *a;
-	mg128_v mv = {0,0,0};
-
-	t->cut = -1, t->n_ok = 0;
-	rs = t->tgt - t->rad - W2 - 1, re = t->tgt + t->rad + W2 + 1;
-	if (rs < 0) rs = 0;
-	if (re > sq->l_seq) re = sq->l_seq;
-	mg_sketch(0, sq->seq + rs, re - rs, gi->w, gi->k, 0, &mv);
-	KMALLOC(0, a, mv.n);
-	for (i = n = 0; i < (int32_t)mv.n; ++i) {
+	int64_t nb = 1LL << gi->b, b1 = (b + 1) * QP_GRP < nb? (b + 1) * QP_GRP : nb, st = s->bst[b * QP_GRP], en = s->bst[b1], k;
+	for (k = st; k < en && k < st + QP_PF; ++k) {
+		mg_idx_prefetch(gi, s->ord[k].x>>8);
+		if (gi->fz) mg_idx_prefetch(gi->fz, s->ord[k].x>>8);
+	}
+	for (k = st; k < en; ++k) {
+		qp_task_t *t = &s->task[s->ord[k].y>>32];
+		int32_t i = (uint32_t)s->ord[k].y;
+		const mg128_t *m = &t->mv.a[i];
 		const uint64_t *cr;
 		const gfa_seg_t *seg;
-		qp_anc_t *p;
+		qp_anc_t *p = &t->a[i];
 		int32_t cnt, pos;
 		uint32_t strand;
-		cr = mg_idx_get(gi, mv.a[i].x>>8, &cnt);
+		if (k + QP_PF < en) { // the lookups are cache misses: start them ahead
+			const mg128_t *o = &s->ord[k + QP_PF];
+			mg_idx_prefetch(gi, o->x>>8);
+			if (gi->fz) mg_idx_prefetch(gi->fz, o->x>>8);
+			__builtin_prefetch(&s->task[o->y>>32].mv.a[(uint32_t)o->y]);
+		}
+		p->q = -1;
+		cr = mg_idx_get(gi, m->x>>8, &cnt);
 		if (gi->fz) { // a frozen index (see mg_index_frz()) holds the rest of the k-mer's hits
 			int n_fr;
-			const uint64_t *fr = mg_idx_get(gi->fz, mv.a[i].x>>8, &n_fr);
+			const uint64_t *fr = mg_idx_get(gi->fz, m->x>>8, &n_fr);
 			if (cnt == 0) cr = fr;
 			cnt += n_fr;
 		}
 		if (cnt != 1 || (gi->sm && mg_skipm_hit(gi->sm, g, cr[0]))) continue; // not unique, or left out by --ggs-skip
 		seg = &g->seg[cr[0]>>32];
 		pos = (uint32_t)cr[0]>>1; // the k-mer's last base on the segment
-		strand = (cr[0] ^ mv.a[i].y) & 1;
-		p = &a[n++];
-		p->q = rs + (int32_t)((uint32_t)mv.a[i].y>>1);
-		if (n > 1 && p->q < a[n - 2].q) sorted = 0;
+		strand = (cr[0] ^ m->y) & 1;
+		p->q = t->rs + (int32_t)((uint32_t)m->y>>1);
 		if (seg->rank != 0 || seg->snid < 0) {
 			p->key = QP_FOREIGN, p->diag = 0, p->seg_ok = 0;
 		} else {
@@ -1174,6 +1278,25 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 			p->diag = strand? r + p->q : r - p->q;
 			p->seg_ok = (pos + 1 - gi->k >= opt->ggs_cut_seg && seg->len - 1 - pos >= opt->ggs_cut_seg);
 		}
+	}
+}
+
+static void qp_scan(void *data, long j, int tid) // kt_for() callback: one target
+{
+	qp_shared_t *s = (qp_shared_t*)data;
+	qp_task_t *t = &s->task[j];
+	const mg_ggopt_t *opt = s->opt;
+	const mg_idx_t *gi = s->gi;
+	const mg_bseq1_t *sq = &s->seq[t->ctg];
+	int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_reach > W? opt->ggs_cut_reach : W, rs = t->rs, re = t->re, i, n, best = -1, sorted = 1;
+	int32_t *buf;
+	uint8_t *ok;
+	qp_anc_t *a = t->a;
+
+	for (i = n = 0; i < (int32_t)t->mv.n; ++i) { // the anchors, in the order of the minimizers
+		if (a[i].q < 0) continue;
+		a[n++] = a[i];
+		if (n > 1 && a[n - 1].q < a[n - 2].q) sorted = 0;
 	}
 	if (!sorted) qsort(a, n, sizeof(qp_anc_t), qp_anc_cmp);
 	KCALLOC(0, ok, n);
@@ -1211,7 +1334,8 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 		if (d < db) best = i; // ties go to the smaller q, which comes first
 	}
 	if (best >= 0) t->cut = a[best].q + 1 - gi->k;
-	free(buf); free(ok); free(a); free(mv.a);
+	free(buf); free(ok); free(a); free(t->mv.a);
+	t->a = 0, t->mv.a = 0, t->mv.n = t->mv.m = 0;
 }
 
 // Cut the contigs seq[] into pieces.  Returns the pieces, as views into seq[] (name and sequence not copied), in contig
@@ -1239,8 +1363,52 @@ mg_bseq1_t *mg_qpiece_split(const mg_idx_t *gi, const mg_ggopt_t *opt, int32_t n
 			++k;
 		}
 	}
-	s.gi = gi, s.opt = opt, s.seq = seq, s.task = task;
-	if (n_task > 0) kt_for(n_threads, qp_scan, &s, n_task);
+	s.gi = gi, s.opt = opt, s.seq = seq, s.task = task, s.n_task = n_task;
+	if (n_task > 0) {
+		int64_t n_part = 0, nb = 1LL << gi->b, b, acc, N;
+		int32_t r;
+		int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_reach > W? opt->ggs_cut_reach : W;
+		for (k = 0; k < n_task; ++k) { // the stretch searched around each target, and its parts
+			qp_task_t *t = &task[k];
+			t->cut = -1, t->n_ok = 0;
+			t->rs = t->tgt - t->rad - W2 - 1, t->re = t->tgt + t->rad + W2 + 1;
+			if (t->rs < 0) t->rs = 0;
+			if (t->re > seq[t->ctg].l_seq) t->re = seq[t->ctg].l_seq;
+			t->p0 = n_part, t->n_part = gi->k & 1? (t->re - t->rs + QP_PART - 1) / QP_PART : 1;
+			n_part += t->n_part;
+		}
+		KMALLOC(0, s.part, n_part);
+		for (k = 0, n_part = 0; k < n_task; ++k)
+			for (j = 0; j < task[k].n_part; ++j)
+				s.part[n_part++] = (uint64_t)k << 32 | j;
+		KCALLOC(0, s.pmv, n_part);
+		KCALLOC(0, s.tmp, n_threads);
+		kt_for(n_threads, qp_sketch, &s, n_part);
+		kt_for(n_threads, qp_join, &s, n_task);
+		for (k = 0; k < n_threads; ++k) free(s.tmp[k].a);
+		free(s.tmp); free(s.pmv); free(s.part);
+		KMALLOC(0, s.off, n_task + 1); // sort all minimizers by bucket, in n_rng ranges of the targets' minimizers together
+		for (k = 0, s.off[0] = 0; k < n_task; ++k) s.off[k + 1] = s.off[k] + task[k].mv.n;
+		N = s.off[n_task];
+		s.n_rng = n_threads;
+		KCALLOC(0, s.rpos, (size_t)s.n_rng << gi->b);
+		KMALLOC(0, s.bst, nb + 1);
+		KMALLOC(0, s.ord, N + 1);
+		kt_for(n_threads, qp_count, &s, s.n_rng);
+		for (b = 0, acc = 0; b < nb; ++b) {
+			s.bst[b] = acc;
+			for (r = 0; r < s.n_rng; ++r) {
+				int64_t c = s.rpos[(size_t)r << gi->b | b];
+				s.rpos[(size_t)r << gi->b | b] = acc, acc += c;
+			}
+		}
+		s.bst[nb] = acc;
+		assert(acc == N);
+		kt_for(n_threads, qp_place, &s, s.n_rng);
+		kt_for(n_threads, qp_look, &s, (nb + QP_GRP - 1) / QP_GRP);
+		free(s.off); free(s.rpos); free(s.bst); free(s.ord);
+		kt_for(n_threads, qp_scan, &s, n_task);
+	}
 	for (k = 0; k < n_task; ++k) n_cut += (task[k].cut >= 0);
 
 	*n_pc = n_seq + n_cut;

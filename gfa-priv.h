@@ -127,7 +127,7 @@ void gfa_scbuf_destroy(gfa_scbuf_t *b);
 int gfa_ins_adj1(const gfa_t *g, int pen, gfa_ins_t *ins, const char *seq);
 int gfa_ins_adj(const gfa_t *g, int min_len, gfa_ins_t *ins, const char *seq);
 int32_t gfa_ins_filter(const gfa_t *g, int32_t n_ins, gfa_ins_t *ins);
-void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins, int32_t n_ctg, const char *const* name, const char *const* seq);
+void gfa_augment(gfa_t *g, int32_t n_ins, const gfa_ins_t *ins, int32_t n_ctg, const char *const* name, const char *const* seq, int32_t *old2new);
 
 gfa_sfa_t *gfa_gfa2sfa(const gfa_t *g, int32_t *n_sfa_, int32_t write_seq);
 
