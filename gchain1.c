@@ -805,6 +805,7 @@ typedef struct {
 	const char *qseq;
 	int32_t n_seg, n_llc, m_llc, n_a;
 	int64_t max_iter; // GWFA gives up after this many iterations; 0 for no cap
+	int64_t first_iter;  // if > 0: search without pruning first, for at most this many iterations; the pruned search only if that hits the cap
 	mg_llchain_t *llc;
 } bridge_aux_t;
 
@@ -959,11 +960,28 @@ void mg_gwfa_dump_graph(const gfa_t *g)
 	gwfa_dump_n = 0;
 }
 
+// one GWFA search from (v0,end0) to (v1,end1) for qseq[qs..qe); r->v is allocated from aux->km if r->s >= 0
+static void bridge_gwfa1(bridge_aux_t *aux, const gfa_edopt_t *opt, int32_t gdp_max_ed, int32_t qs, int32_t qe, uint32_t v0, int32_t end0,
+						 uint32_t v1, int32_t end1, gfa_edrst_t *r)
+{
+	void *z = gfa_ed_init(aux->km, opt, aux->g, aux->es, qe - qs, &aux->qseq[qs], v0, end0);
+	gfa_ed_step(z, v1, end1, gdp_max_ed, r);
+	gfa_ed_destroy(z);
+}
+
+/*
+ * The pruned search (max_lag) drops every diagonal whose anti-diagonal lags the furthest one by more than gdp_max_ed/2.
+ * In a repeat array the furthest diagonal can be on another copy that matches the query for tens of kb and then cannot
+ * reach the target, while the true path, a few edits behind, is dropped within the first 16 steps; the search then fails
+ * and shortest-k bridges the gap with a path that leaves the whole array to be inserted again. An unpruned search is exact
+ * (the smallest edit distance, or none within gdp_max_ed) but its wavefront can grow without bound, so first_iter caps
+ * it: it searches without pruning first and keeps that answer unless the search hit its cap.
+ */
 static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max_ed, int32_t gdp_drop, const mg_lchain_t *l0, const mg_lchain_t *l1, int32_t *ed)
 {
 	uint32_t v0 = l0->v, v1 = l1->v;
-	int32_t qs = l0->qe - kmer_size, qe = l1->qs + kmer_size, end0, end1, j;
-	void *z;
+	int32_t qs = l0->qe - kmer_size, qe = l1->qs + kmer_size, end0, end1, j, done = 0;
+	int64_t n_iter_other = 0; // iterations of the search whose result is not kept
 	gfa_edopt_t opt;
 	gfa_edrst_t r;
 	double t0 = mg_gwfa_dump_prefix? realtime() : 0.0;
@@ -975,16 +993,23 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 	gfa_edopt_init(&opt);
 	opt.traceback = 1, opt.max_chk = 1000, opt.bw_dyn = 1000, opt.max_lag = gdp_max_ed/2;
 	opt.i_term = aux->max_iter, opt.drop_inf = gdp_drop;
-	z = gfa_ed_init(aux->km, &opt, aux->g, aux->es, qe - qs, &aux->qseq[qs], v0, end0);
-	gfa_ed_step(z, v1, end1, gdp_max_ed, &r);
+	if (aux->first_iter > 0) { // unpruned first: final unless it hit the cap (a failure below the cap means no path within gdp_max_ed)
+		gfa_edopt_t o1 = opt;
+		o1.max_lag = 0, o1.i_term = aux->first_iter;
+		bridge_gwfa1(aux, &o1, gdp_max_ed, qs, qe, v0, end0, v1, end1, &r);
+		if (r.s >= 0 || r.n_iter <= o1.i_term) done = 1;
+		else n_iter_other += r.n_iter;
+	}
+	if (!done) {
+		bridge_gwfa1(aux, &opt, gdp_max_ed, qs, qe, v0, end0, v1, end1, &r);
+		if (mg_gwfa_dump_prefix && r.n_iter >= mg_gwfa_dump_min)
+			gwfa_dump(&opt, gdp_max_ed, qs, qe, &aux->qseq[qs], v0, end0, v1, end1, &r, realtime() - t0);
+	}
 	if (mg_gwfa_dump_prefix) {
 		__sync_fetch_and_add(&gwfa_stat_n, 1);
-		__sync_fetch_and_add(&gwfa_stat_iter, r.n_iter);
+		__sync_fetch_and_add(&gwfa_stat_iter, r.n_iter + n_iter_other);
 		__sync_fetch_and_add(&gwfa_stat_us, (int64_t)((realtime() - t0) * 1e6));
 	}
-	if (mg_gwfa_dump_prefix && r.n_iter >= mg_gwfa_dump_min)
-		gwfa_dump(&opt, gdp_max_ed, qs, qe, &aux->qseq[qs], v0, end0, v1, end1, &r, realtime() - t0);
-	gfa_ed_destroy(z);
 	//fprintf(stdout, "qs=%d,qe=%d,v0=%c%s:%d:%d,v1=%c%s:%d,s=%d,nv=%d\n", qs, qe, "><"[v0&1], aux->g->seg[v0>>1].name, end0, aux->g->seg[v0>>1].len - end0 - 1, "><"[v1&1], aux->g->seg[v1>>1].name, end1, r.s, r.nv);
 	if (r.s < 0) return 0;
 
@@ -1145,7 +1170,7 @@ static inline uint32_t gchain_hash(uint32_t hash, const mg_lchain_t *lc, int32_t
 // With n_threads > 1 the gaps between different segments are searched in parallel; the result does not depend on n_threads.
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
-							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int32_t n_seg, const char *qseq, int n_threads)
+							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int64_t gdp_first, int32_t n_seg, const char *qseq, int n_threads)
 {
 	mg_gchains_t *gc;
 	int32_t i, j, k, st, kmer_size, par, n_task = 0, m_task = 0, ti = 0, nt = 0;
@@ -1201,7 +1226,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 			if (nt > n_task) nt = n_task;
 			KCALLOC(km, waux, nt);
 			for (i = 0; i < nt; ++i)
-				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter;
+				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter, waux[i].first_iter = gdp_first;
 			memset(&bp, 0, sizeof(bp));
 			bp.kmer_size = kmer_size, bp.gdp_max_ed = gdp_max_ed, bp.gdp_drop = gdp_drop, bp.lc = lc, bp.task = task, bp.aux = waux;
 			if (nt > 1) kt_for(nt, bridge_worker, &bp, n_task);
@@ -1212,7 +1237,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 
 	// core loop (Phase C when par)
 	memset(&aux, 0, sizeof(aux));
-	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter;
+	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter, aux.first_iter = gdp_first;
 	for (i = k = 0, st = 0, aux.n_a = 0; i < n_u; ++i) {
 		int32_t n_a0 = aux.n_a, n_llc0 = aux.n_llc, nui = (int32_t)u[i];
 		if (keep[i]) {
