@@ -145,6 +145,7 @@ static void cigar_save(mg_gchains_t *gt, mg_gchain_t *gc, int32_t off_a0, const 
  *****************************************************************************/
 
 #define MG_CIGAR_PAR_MIN_TASK 16 // don't start threads for fewer alignments than this
+#define MG_CIGAR_MAX_TEAM     8  // threads at most for the wavefronts of one alignment; more spin between steps for little gain
 
 typedef struct { // one anchor gap gt->a[off_a0+j0] -> gt->a[off_a0+j] that needs an alignment
 	int32_t gc_i;         // the gchain this gap belongs to; the tasks are in gchain and anchor order
@@ -224,7 +225,8 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 	l_seq = cigar_tseq(0, cp->g, cp->es, cp->gt, t->l0, t->l, (int32_t)q->x, (int32_t)cp->gt->a[t->off_a0 + t->j].x, &w->seq, &w->m_seq);
 	assert(l_seq == t->l_seq);
 	cigar_wfa_opt(cp->mo, &opt);
-	opt.n_threads = cp->n_threads, opt.n_threads_now = cigar_threads_now, opt.n_threads_data = cp;
+	opt.n_threads = cp->n_threads < MG_CIGAR_MAX_TEAM? cp->n_threads : MG_CIGAR_MAX_TEAM;
+	opt.n_threads_now = cigar_threads_now, opt.n_threads_data = cp;
 	double rt = (mg_dbg_flag&MG_DBG_MINIWFA)? realtime() : 0.0;
 	__atomic_fetch_add(&cp->n_started, 1, __ATOMIC_RELAXED);
 	mwf_wfa_auto_par(w->km_wfa, &opt, l_seq, w->seq, t->qlen, qs, &rst, cp->nt_gap);
