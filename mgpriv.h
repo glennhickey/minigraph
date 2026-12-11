@@ -113,6 +113,11 @@ static inline float mg_log2(float x) // NB: this doesn't work when x<2
 
 extern unsigned char seq_nt4_table[256];
 
+extern char *mg_gwfa_dump_prefix; // --dbg-gwfa-dump: see gchain1.c
+extern int64_t mg_gwfa_dump_min;
+extern int32_t mg_gwfa_dump_fi;
+void mg_gwfa_dump_graph(const gfa_t *g);
+
 void mg_sketch(void *km, const char *str, int len, int w, int k, uint32_t rid, mg128_v *p);
 void mg_sketch_part(void *km, const char *str, int64_t len, int w, int k, uint32_t rid, int64_t st, int64_t en, mg128_v *p, mg128_v *tmp);
 

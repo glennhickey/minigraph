@@ -211,6 +211,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 		} else mg_free_maprst(prev);
 		prev = 0;
 		if (fz) KREALLOC(0, old2new, g->n_seg);
+		mg_gwfa_dump_fi = i;
 		if ((go->flag & MG_G_PIECES) && (opt0->flag & MG_M_CIGAR)) { // map long contigs as pieces; ggsimple puts them together
 			maprst_t pr;
 			mg_qpiece_t *pc;
@@ -218,11 +219,13 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 			pr.seq = mg_qpiece_split(gi, go, r->n_seq, r->seq, n_threads, &pr.n_seq, &pc); // views into r->seq[]
 			KCALLOC(0, pr.gcs, pr.n_seq);
 			ggen_map(gi, &opt, &pr, n_threads, &fr);
+			if (mg_gwfa_dump_prefix) mg_gwfa_dump_graph(g);
 			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc, gi->sm, old2new);
 			for (j = 0; j < pr.n_seq; ++j) mg_gchain_free(pr.gcs[j]);
 			free(pr.gcs); free(pr.seq); free(pc);
 		} else {
 			ggen_map(gi, &opt, r, n_threads, &fr);
+			if (mg_gwfa_dump_prefix) mg_gwfa_dump_graph(g);
 			if (opt0->flag & MG_M_CIGAR)
 				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0, gi->sm, old2new);
 			else
