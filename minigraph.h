@@ -65,6 +65,7 @@ typedef struct {
 	int occ_max1, occ_max1_cap;
 	float occ_max1_frac;
 	float q_occ_frac;
+	int64_t q_anchor_max; // a minimizer with more anchors than this (query copies x graph copies) is repetitive; 0 for no limit
 	int bw, bw_long;
 	int rmq_size_cap;
 	int rmq_rescue_size;

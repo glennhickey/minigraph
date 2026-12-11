@@ -50,6 +50,7 @@ static ko_longopt_t long_options[] = {
 	{ "cap-calloc",   ko_required_argument, 328 },
 	{ "gdp-max-ed",   ko_required_argument, 329 },
 	{ "q-occ-frac",   ko_required_argument, 330 },
+	{ "q-anchor-max", ko_required_argument, 358 },
 	{ "lc-threads",   ko_required_argument, 331 },
 	{ "gdp-drop",     ko_required_argument, 332 },
 	{ "par-align",    ko_no_argument,       333 },
@@ -200,6 +201,7 @@ int main(int argc, char *argv[])
 		else if (c == 328) opt.cap_kalloc = mm_parse_num(o.arg); // --cap-kalloc
 		else if (c == 329) opt.gdp_max_ed = mm_parse_num(o.arg); // --gdp-max-ed
 		else if (c == 330) opt.q_occ_frac = atof(o.arg);      // --q-occ-frac
+		else if (c == 358) opt.q_anchor_max = mm_parse_num(o.arg); // --q-anchor-max
 		else if (c == 331) opt.lc_threads = atoi(o.arg);      // --lc-threads
 		else if (c == 332) opt.gdp_drop = atoi(o.arg);        // --gdp-drop
 		else if (c == 356) opt.gdp_max_iter = mm_parse_num(o.arg); // --gdp-max-iter
@@ -321,6 +323,8 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    -U INT[,INT] choose the minimizer occurrence threshold within this interval [%d,%d]\n", opt.occ_max1, opt.occ_max1_cap);
 		fprintf(fp_help, "    --q-occ-frac FLOAT\n");
 		fprintf(fp_help, "                 ignore a query minimizer occurring in >FLOAT of query minimizers [%g]\n", opt.q_occ_frac);
+		fprintf(fp_help, "    --q-anchor-max NUM\n");
+		fprintf(fp_help, "                 ignore a minimizer whose query copies times graph copies exceed NUM; 0 for no limit [%lld]\n", (long long)opt.q_anchor_max);
 		fprintf(fp_help, "    --lc-threads INT\n");
 		fprintf(fp_help, "                 threads for chaining, bridging and (unless --no-par-align) base-aligning one query sequence; 0 for auto [%d]\n", opt.lc_threads);
 		fprintf(fp_help, "    --gdp-drop INT\n");

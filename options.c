@@ -19,6 +19,7 @@ void mg_mapopt_init(mg_mapopt_t *mo)
 	mo->occ_max1 = 50, mo->occ_max1_cap = 250;
 	mo->occ_max1_frac = 2e-4f;
 	mo->q_occ_frac = 0.0f;
+	mo->q_anchor_max = 0;
 	mo->lc_threads = 0;
 	mo->max_gap = 5000;
 	mo->max_gap_ref = -1;

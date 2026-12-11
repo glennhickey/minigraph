@@ -117,6 +117,41 @@ static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ
 	kfree(km, a);
 }
 
+// A minimizer gives (copies in the query) x (copies in the graph) anchors. The graph-side threshold (max_occ) only
+// looks at the second factor, so an array that is abundant in the query but rare in the graph - typically a satellite
+// the reference has as N, such as 1q12, 16q11 or Yq12 in GRCh38 - passes it and floods chaining with anchors. Flag
+// (as mm_seed_mz_flt() does) every query copy of a minimizer whose anchors would exceed q_anchor_max. A minimizer at
+// or over max_occ in the graph is repetitive already, so this changes nothing where the graph holds the array.
+static void mm_seed_mz_flt_anchors(void *km, const mg_idx_t *gi, mg128_v *mv, int32_t max_occ, int64_t q_anchor_max)
+{
+	mg128_t *a;
+	size_t i, j, st;
+	int64_t q_min;
+	if (q_anchor_max <= 0 || max_occ <= 1) return;
+	q_min = q_anchor_max / (max_occ - 1); // with fewer query copies, even max_occ-1 graph copies stay within the limit
+	if (mv->n <= (size_t)q_min) return;
+	KMALLOC(km, a, mv->n);
+	for (i = 0; i < mv->n; ++i)
+		a[i].x = mv->a[i].x>>8, a[i].y = i;
+	radix_sort_128x(a, a + mv->n);
+	for (st = 0, i = 1; i <= mv->n; ++i) {
+		if (i == mv->n || a[i].x != a[st].x) {
+			int64_t cnt = i - st;
+			if (cnt > q_min && !(mv->a[a[st].y].y & MG_MINI_FLT)) {
+				int t, n_fr = 0;
+				mg_idx_get(gi, a[st].x, &t);
+				if (gi->fz) mg_idx_get(gi->fz, a[st].x, &n_fr);
+				t += n_fr;
+				if (t < max_occ && cnt * t > q_anchor_max)
+					for (j = st; j < i; ++j)
+						mv->a[a[j].y].y |= MG_MINI_FLT;
+			}
+			st = i;
+		}
+	}
+	kfree(km, a);
+}
+
 #include "ksort.h"
 #define heap_lt(a, b) ((a).x > (b).x)
 KSORT_INIT(heap, mg128_t, heap_lt)
@@ -694,6 +729,7 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	if (mg_dbg_flag & MG_DBG_QNAME) dbg_clk_start(&clk);
 	collect_minimizers(b->km, opt, gi, n_segs, qlens, seqs, &mv, mg_par_threads(b, opt, qlen_sum));
 	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(b->km, &mv, opt->occ_max1, opt->q_occ_frac);
+	if (opt->q_anchor_max > 0) mm_seed_mz_flt_anchors(b->km, gi, &mv, opt->occ_max1, opt->q_anchor_max);
 	if (mg_dbg_flag & MG_DBG_QNAME) rt_sk = realtime() - clk.rt;
 	if (opt->flag & MG_M_HEAP_SORT) a = collect_seed_hits_heap(b->km, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos);
 	else a = collect_seed_hits(b->km, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos, mg_par_threads(b, opt, qlen_sum));
