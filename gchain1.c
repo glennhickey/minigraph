@@ -491,6 +491,7 @@ static void gc_dp_run(gc_dp_t *d)
 	mg_gc1_stat_t *st = d->st;
 	int32_t i, j, k, n_dst, m_dst = 0;
 	mg_path_dst_t *dst = 0;
+	double *cpu_i = st? (double*)calloc(gp->n_ext, sizeof(double)) : 0; // --dbg-qname: the CPU time of the search of each lchain
 	for (i = 0; i < gp->n_ext; ++i) {
 		const gc_frag_t *ai = &a[i];
 		const mg_lchain_t *li = &lc[ai->i];
@@ -502,7 +503,11 @@ static void gc_dp_run(gc_dp_t *d)
 			while (__atomic_load_n(&pp->state[i], __ATOMIC_ACQUIRE) != GC_SPEC)
 				kt_pause(&n_wait);
 			sp = &pp->spec[i];
-			if (st) st->t_spec += realtime() - rt, ++st->n_spec, st->cpu_spec += sp->cpu_ns * 1e-9, st->dst_spec += sp->n_dst, st->dst_dp += n_dst;
+			if (st) {
+				st->t_spec += realtime() - rt, ++st->n_spec, st->cpu_spec += sp->cpu_ns * 1e-9, st->dst_spec += sp->n_dst, st->dst_dp += n_dst;
+				if (st->cpu_max < sp->cpu_ns * 1e-9) st->cpu_max = sp->cpu_ns * 1e-9;
+				cpu_i[i] = sp->cpu_ns * 1e-9;
+			}
 		}
 		{ // confirm reach-ability
 			// test reach-ability without sequences
@@ -511,7 +516,12 @@ static void gc_dp_run(gc_dp_t *d)
 			} else {
 				int64_t cpu = st? kt_thread_cpu_ns() : 0;
 				mg_shortest_k(d->km, g, li->v^1, n_dst, dst, gp->max_dist_g + (g->seg[li->v>>1].len - li->rs), MG_MAX_SHORT_K, 0);
-				if (st) st->cpu_serial += (kt_thread_cpu_ns() - cpu) * 1e-9, ++st->n_serial, st->n_miss += (sp != 0);
+				if (st) {
+					double c = (kt_thread_cpu_ns() - cpu) * 1e-9;
+					st->cpu_serial += c, ++st->n_serial, st->n_miss += (sp != 0);
+					if (st->cpu_max < c) st->cpu_max = c;
+					cpu_i[i] += c;
+				}
 			}
 			if (sp) free(sp->dst), free(sp->ev), sp->dst = 0, sp->ev = 0;
 			// remove unreachable destinations
@@ -550,6 +560,21 @@ static void gc_dp_run(gc_dp_t *d)
 		if (pp) __atomic_store_n(&pp->prog, i + 1, __ATOMIC_RELEASE); // p[i] is final
 	}
 	kfree(d->km, dst);
+	if (cpu_i) { // --dbg-qname: how many searches start from the same vertex, and the CPU time of the longest search from each
+		uint64_t *key = (uint64_t*)malloc(gp->n_ext * sizeof(uint64_t));
+		double mx = 0.0;
+		for (i = 0; i < gp->n_ext; ++i)
+			key[i] = (uint64_t)lc[a[i].i].v << 32 | i;
+		radix_sort_gfa64(key, key + gp->n_ext);
+		for (i = 0; i < gp->n_ext; ++i) {
+			double c = cpu_i[(int32_t)key[i]];
+			if (i == 0 || key[i]>>32 != key[i-1]>>32) st->cpu_src += mx, mx = 0.0, ++st->n_src;
+			if (mx < c) mx = c;
+		}
+		st->cpu_src += mx;
+		free(key);
+		free(cpu_i);
+	}
 }
 
 static void gc_pipe_worker(void *data, long k, int tid) // kt_for() callback: item 0 is the DP; item k > 0, the search for lchain k-1

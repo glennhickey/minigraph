@@ -164,6 +164,9 @@ typedef struct { // --dbg-qname: what the last mg_gchain1_dp() call on a thread 
 	double t_spec;     // wall time the DP waited for searches ahead of it
 	double cpu_spec;   // CPU time of those searches
 	double cpu_serial; // CPU time of the searches the DP made itself (n_serial of them)
+	double cpu_max;    // CPU time of the longest search, ahead or by the DP
+	int32_t n_src;     // vertices the searches start from
+	double cpu_src;    // sum over those vertices of the CPU time of the longest search from each
 	int64_t n_spec, n_miss;      // lchains searched ahead of the DP, and of those, the ones the DP searched again
 	int64_t dst_spec, dst_dp;    // for the lchains searched ahead: the candidates of those searches, and of the DP's
 } mg_gc1_stat_t;
