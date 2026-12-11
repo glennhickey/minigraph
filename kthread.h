@@ -10,6 +10,7 @@ extern "C" {
 void kt_for(int n_threads, void (*func)(void*,long,int), void *data, long n);
 void kt_for_pool(int n_threads, void (*func)(void*,long,int), void *data, long n); // kt_for() whose nested kt_for() calls share its threads
 int kt_for_in_pool(void); // whether this thread runs an item of kt_for_pool()
+int kt_pool_n_idle(void); // the threads of this thread's kt_for_pool() that are waiting for work (a snapshot); 0 outside one
 void kt_pause(int *n_calls); // for a thread that waits for another: yields the first 64 times, then sleeps 20us; *n_calls starts at 0
 
 extern __thread volatile int64_t *kt_for_cpu_ns; // debugging; see kthread.c

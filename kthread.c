@@ -227,6 +227,11 @@ int kt_for_in_pool(void)
 	return kt_pool_cur != 0;
 }
 
+int kt_pool_n_idle(void)
+{
+	return kt_pool_cur? __atomic_load_n(&kt_pool_cur->n_idle, __ATOMIC_RELAXED) : 0;
+}
+
 void kt_pause(int *n_calls)
 {
 	if (++*n_calls <= 64) {
