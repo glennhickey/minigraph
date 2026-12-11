@@ -134,6 +134,13 @@ static void cigar_save(mg_gchains_t *gt, mg_gchain_t *gc, int32_t off_a0, const 
  * are appended in the same order by the same code, so the stored CIGAR is
  * byte-identical whatever the thread count. With n_threads <= 1 there is no
  * Phase A or B and the core loop is the original code.
+ *
+ * A single gap can be most of the work: a 100-300 kb gap across segmental
+ * duplications takes minutes, while the rest of the query takes seconds. Phase
+ * B therefore also lets miniwfa split the wide wavefronts of such an alignment
+ * across the threads that have run out of gaps (with the same result); see
+ * cigar_threads_now(). For a short gap the band never gets wide enough and no
+ * extra thread starts.
  *****************************************************************************/
 
 #define MG_CIGAR_PAR_MIN_TASK 16 // don't start threads for fewer alignments than this
@@ -163,7 +170,27 @@ typedef struct {
 	const char *qseq, *qname;
 	cigar_task_t *task;
 	cigar_worker_t *w;   // one per thread
+	int32_t n_threads;   // threads Phase B may use; miniwfa may split one wide alignment across the idle ones
+	int32_t nt, n_task;  // kt_for() threads and tasks
+	int32_t n_started, n_done; // tasks; the __atomic builtins
 } cigar_par_t;
+
+/*
+ * How many threads a wide alignment may use now: its own, plus its share of the idle ones. While tasks are still
+ * queued every kt_for() thread is busy or about to be; after that, the threads that have run out of tasks are idle and
+ * are shared among the alignments still running. When Phase B runs on the calling thread alone, the rest are all idle.
+ */
+static int32_t cigar_threads_now(void *data)
+{
+	cigar_par_t *cp = (cigar_par_t*)data;
+	int32_t started, running, idle;
+	if (cp->nt <= 1) return cp->n_threads;
+	started = __atomic_load_n(&cp->n_started, __ATOMIC_RELAXED);
+	if (started < cp->n_task) return 1;
+	running = started - __atomic_load_n(&cp->n_done, __ATOMIC_RELAXED);
+	idle = cp->n_threads - running;
+	return running < 1 || idle <= 0? 1 : 1 + idle / running;
+}
 
 static void cigar_wfa_opt(const mg_mapopt_t *mo, mwf_opt_t *opt)
 {
@@ -191,7 +218,10 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 	l_seq = cigar_tseq(0, cp->g, cp->es, cp->gt, t->l0, t->l, (int32_t)q->x, (int32_t)cp->gt->a[t->off_a0 + t->j].x, &w->seq, &w->m_seq);
 	assert(l_seq == t->l_seq);
 	cigar_wfa_opt(cp->mo, &opt);
+	opt.n_threads = cp->n_threads, opt.n_threads_now = cigar_threads_now, opt.n_threads_data = cp;
+	__atomic_fetch_add(&cp->n_started, 1, __ATOMIC_RELAXED);
 	mwf_wfa_auto(w->km_wfa, &opt, l_seq, w->seq, t->qlen, qs, &rst);
+	__atomic_fetch_add(&cp->n_done, 1, __ATOMIC_RELAXED);
 	t->n_cigar = rst.n_cigar;
 	if (rst.n_cigar > 0) { // keep the CIGAR for Phase C
 		KMALLOC(w->km_out, t->cigar, rst.n_cigar);
@@ -260,6 +290,7 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 			KCALLOC(km, w, nt);
 			memset(&cp, 0, sizeof(cp));
 			cp.g = g, cp.es = es, cp.gt = gt, cp.mo = mo, cp.qseq = qseq, cp.qname = qname, cp.task = task, cp.w = w;
+			cp.n_threads = n_threads, cp.nt = nt, cp.n_task = n_task;
 			if (nt > 1) kt_for(nt, cigar_worker, &cp, n_task);
 			else for (i = 0; i < n_task; ++i) cigar_worker(&cp, i, 0);
 		}

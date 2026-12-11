@@ -42,6 +42,9 @@ typedef struct {
 	int64_t sub_iter; // in mwf_wfa_chain(), try the standard mode up to this many cells before the low-memory mode
 	// chaining heuristics
 	int32_t max_occ, kmer, min_len;
+	int32_t n_threads; // threads for one alignment, the caller's included; 0 or 1 to stay on the caller's. Same result either way
+	int32_t (*n_threads_now)(void *data); // if set, asked at each step wide enough to split: how many threads it may use now
+	void *n_threads_data;
 } mwf_opt_t;
 
 typedef struct {
@@ -72,6 +75,10 @@ void mwf_opt_init(mwf_opt_t *opt);
  *
  * mwf_wfa_auto() calls mwf_wfa_exact() for penalty up to 5000. If fails,
  * it invokes mwf_wfa_chain() with a step size of 5000.
+ *
+ * With opt->n_threads > 1, the wide wavefronts of a long alignment are split
+ * across up to that many threads, fewer if opt->n_threads_now says so. The
+ * result is the same as with one thread.
  *
  * @param km      kalloc handler. Set to NULL to use malloc.
  * @param opt     parameters

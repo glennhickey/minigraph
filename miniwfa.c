@@ -1,7 +1,10 @@
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <sched.h>
 #include "miniwfa.h"
 #include "kalloc.h"
 
@@ -69,6 +72,7 @@ static void wf_cigar_push1(void *km, wf_cigar_t *c, int32_t op, int32_t len)
 
 typedef struct {
 	int32_t lo, hi;
+	int32_t cap; // diagonals mem has room for
 	int32_t *mem, *H, *E1, *E2, *F1, *F2;
 } wf_slice_t;
 
@@ -77,9 +81,14 @@ typedef struct {
 	wf_slice_t *a;
 } wf_stripe_t;
 
+/*
+ * A slice keeps its memory from one round of the stripe to the next, with room for the band to widen, so that a long
+ * alignment writes each new wavefront over the same few megabytes rather than over a new allocation at every step. In
+ * a wide alignment the steps are bound by memory traffic, and more so when the band is split across threads.
+ */
 void wf_stripe_add(void *km, wf_stripe_t *wf, int32_t lo, int32_t hi)
 {
-	int32_t i, n, m1 = wf->max_pen + 1, m2 = m1 * 2;
+	int32_t i, n, st, m1 = wf->max_pen + 1, m2 = m1 * 2;
 	wf_slice_t *f;
 	++wf->s;
 	++wf->top;
@@ -87,13 +96,17 @@ void wf_stripe_add(void *km, wf_stripe_t *wf, int32_t lo, int32_t hi)
 	f = &wf->a[wf->top];
 	f->lo = lo, f->hi = hi;
 	n = hi - lo + 1;
-	kfree(km, f->mem);
-	f->mem = Kmalloc(km, int32_t, 5 * (n + m2));
+	if (n > f->cap) {
+		kfree(km, f->mem);
+		f->cap = n + (n>>3) + 64;
+		f->mem = Kmalloc(km, int32_t, 5 * ((int64_t)f->cap + m2));
+	}
+	st = f->cap + m2; // the distance between the five arrays
 	f->H = f->mem + m1;
-	f->E1 = f->H  + n + m2;
-	f->F1 = f->E1 + n + m2;
-	f->E2 = f->F1 + n + m2;
-	f->F2 = f->E2 + n + m2;
+	f->E1 = f->H  + st;
+	f->F1 = f->E1 + st;
+	f->E2 = f->F1 + st;
+	f->F2 = f->E2 + st;
 	for (i = -m1; i < 0; ++i)
 		f->H[i] = f->E1[i] = f->E2[i] = f->F1[i] = f->F2[i] = WF_NEG_INF;
 	for (i = n; i < n + m1; ++i)
@@ -417,22 +430,272 @@ static void wf_next_sf(int32_t lo, int32_t hi, const uint8_t *ax, int32_t *H, in
 }
 
 /*
+ * Parallel wavefronts
+ *
+ * With opt->n_threads > 1, a step whose band is wide enough is split by diagonal into parts, one per thread. A cell of
+ * the next wavefront depends only on earlier wavefronts, and the extension of a diagonal along exact matches only on
+ * that diagonal, so each part computes exactly what the serial loop computes for its diagonals. Where the serial loop
+ * stops at the first diagonal to reach the end of the matrix, the parts each report their first such diagonal and the
+ * lowest one is taken. Everything else - allocation, the band bounds, shrinking, snapshots, traceback - stays on the
+ * calling thread, so the result does not depend on the number of threads. The threads are started at the first step
+ * wide enough to split, so an alignment that never gets that wide never starts any. Between steps they spin briefly,
+ * then yield, then sleep. A band holds ~10^4 diagonals and a step takes tens of microseconds, so a step is the unit.
+ */
+#ifndef WF_PAR_MIN_PART
+#define WF_PAR_MIN_PART 2048 // a part has at least this many diagonals; a narrower band stays on the calling thread
+#endif
+#define WF_PAR_MAX      256  // threads at most
+#define WF_SPIN         2000 // pause instructions before yielding, when waiting for a step
+#define WF_YIELD        200  // yields before sleeping
+
+typedef void (*wf_job_f)(void *data, int32_t i);
+
+typedef struct wf_pool_s wf_pool_t;
+
+typedef struct {
+	wf_pool_t *p;
+	int32_t i;
+	int32_t gen;    // bumped by the caller to hand the worker a part of the current step
+	int32_t asleep; // set by the worker, under p->mtx, while it waits on cv
+	pthread_cond_t cv;
+	char pad[64];   // keep the workers' gen off each other's cache lines
+} wf_worker_t;
+
+struct wf_pool_s {
+	int32_t n; // threads in all, the caller's included
+	int32_t n_done, quit; // shared; accessed with the __atomic builtins
+	wf_job_f func;
+	void *data;
+	pthread_mutex_t mtx;
+	pthread_t *tid;
+	wf_worker_t *w;
+};
+
+typedef struct {
+	int32_t n_threads;
+	int32_t (*n_threads_now)(void*); // from mwf_opt_t
+	void *n_threads_data;
+	wf_pool_t *pool; // started by the first step wide enough to split
+} wf_par_t;
+
+static inline void wf_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#endif
+}
+
+// A worker waits for its gen to change: it spins, then yields, then sleeps. A worker that a step does not need is not
+// woken, so with fewer parts than threads the rest go to sleep rather than take CPU from other work.
+static void *wf_worker(void *arg)
+{
+	wf_worker_t *w = (wf_worker_t*)arg;
+	wf_pool_t *p = w->p;
+	int32_t gen = 0;
+	for (;;) {
+		int32_t g, k;
+		for (k = 0; (g = __atomic_load_n(&w->gen, __ATOMIC_SEQ_CST)) == gen; ++k) {
+			if (k < WF_SPIN) {
+				wf_pause();
+			} else if (k < WF_SPIN + WF_YIELD) {
+				sched_yield();
+			} else { // sleep; wf_pool_wake() signals a sleeper
+				pthread_mutex_lock(&p->mtx);
+				__atomic_store_n(&w->asleep, 1, __ATOMIC_SEQ_CST);
+				while (__atomic_load_n(&w->gen, __ATOMIC_SEQ_CST) == gen)
+					pthread_cond_wait(&w->cv, &p->mtx);
+				__atomic_store_n(&w->asleep, 0, __ATOMIC_SEQ_CST);
+				pthread_mutex_unlock(&p->mtx);
+				k = -1;
+			}
+		}
+		gen = g;
+		if (__atomic_load_n(&p->quit, __ATOMIC_SEQ_CST)) break;
+		p->func(p->data, w->i);
+		__atomic_fetch_add(&p->n_done, 1, __ATOMIC_SEQ_CST);
+	}
+	return 0;
+}
+
+// Hand worker i the current step. Both sides use sequentially consistent atomics: either the worker sees the new gen
+// before it waits, or the caller sees it asleep and signals it under the mutex it waits with.
+static void wf_pool_wake(wf_pool_t *p, int32_t i)
+{
+	wf_worker_t *w = &p->w[i];
+	__atomic_store_n(&w->gen, w->gen + 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&w->asleep, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&p->mtx);
+		pthread_cond_signal(&w->cv);
+		pthread_mutex_unlock(&p->mtx);
+	}
+}
+
+static wf_pool_t *wf_pool_init(int32_t n)
+{
+	int32_t i;
+	wf_pool_t *p;
+	p = (wf_pool_t*)calloc(1, sizeof(wf_pool_t));
+	p->n = n;
+	pthread_mutex_init(&p->mtx, 0);
+	p->tid = (pthread_t*)calloc(n, sizeof(pthread_t));
+	p->w = (wf_worker_t*)calloc(n, sizeof(wf_worker_t));
+	for (i = 1; i < n; ++i) {
+		p->w[i].p = p, p->w[i].i = i;
+		pthread_cond_init(&p->w[i].cv, 0);
+		pthread_create(&p->tid[i], 0, wf_worker, &p->w[i]);
+	}
+	return p;
+}
+
+static void wf_pool_destroy(wf_pool_t *p)
+{
+	int32_t i;
+	if (p == 0) return;
+	__atomic_store_n(&p->quit, 1, __ATOMIC_SEQ_CST);
+	for (i = 1; i < p->n; ++i)
+		wf_pool_wake(p, i);
+	for (i = 1; i < p->n; ++i) {
+		pthread_join(p->tid[i], 0);
+		pthread_cond_destroy(&p->w[i].cv);
+	}
+	pthread_mutex_destroy(&p->mtx);
+	free(p->tid);
+	free(p->w);
+	free(p);
+}
+
+static void wf_pool_run(wf_pool_t *p, int32_t n, wf_job_f func, void *data) // func(data, i) for every i in [0, n); i = 0 on the caller
+{
+	int32_t i, k;
+	p->func = func, p->data = data;
+	__atomic_store_n(&p->n_done, 0, __ATOMIC_SEQ_CST);
+	for (i = 1; i < n; ++i)
+		wf_pool_wake(p, i);
+	func(data, 0);
+	for (k = 0; __atomic_load_n(&p->n_done, __ATOMIC_SEQ_CST) < n - 1; ++k) {
+		if (k < WF_SPIN) wf_pause();
+		else sched_yield();
+	}
+}
+
+static void wf_par_init(wf_par_t *par, const mwf_opt_t *opt)
+{
+	int32_t n = opt->n_threads;
+	par->n_threads = n < 1? 1 : n < WF_PAR_MAX? n : WF_PAR_MAX;
+	par->n_threads_now = opt->n_threads_now, par->n_threads_data = opt->n_threads_data;
+	par->pool = 0;
+}
+
+static void wf_par_destroy(wf_par_t *par)
+{
+	wf_pool_destroy(par->pool);
+	par->pool = 0;
+}
+
+static int32_t wf_par_parts(const wf_par_t *par, int32_t w) // the number of parts to split a band of w diagonals into
+{
+	int32_t n;
+	if (par == 0 || par->n_threads <= 1) return 1;
+	n = w / WF_PAR_MIN_PART;
+	if (n > par->n_threads) n = par->n_threads;
+	if (n > 1 && par->n_threads_now) {
+		int32_t m = par->n_threads_now(par->n_threads_data);
+		if (n > m) n = m;
+	}
+	return n < 1? 1 : n;
+}
+
+static void wf_par_run(wf_par_t *par, int32_t n, wf_job_f func, void *data)
+{
+	if (par->pool == 0) par->pool = wf_pool_init(par->n_threads);
+	wf_pool_run(par->pool, n, func, data);
+}
+
+static inline void wf_part(int32_t lo, int32_t hi, int32_t i, int32_t n, int32_t *a, int32_t *b) // part i of n of [lo,hi]
+{
+	int64_t w = (int64_t)hi - lo + 1;
+	*a = lo + (int32_t)(w * i / n);
+	*b = lo + (int32_t)(w * (i + 1) / n) - 1;
+}
+
+// Extend the diagonals [a,b] of H along exact matches. *hit is the first diagonal to reach the end of the matrix, whose
+// H is left as it is, as the serial loop always left it, and *eq is whether it had nothing to extend; INT32_MAX if none.
+static inline void wf_ext_range(int32_t *H, int32_t a, int32_t b, int32_t tl, const char *pts, int32_t ql, const char *pqs, int32_t *hit, int8_t *eq)
+{
+	int32_t d;
+	*hit = INT32_MAX, *eq = 0;
+	for (d = a; d <= b; ++d) {
+		int32_t k;
+		if (H[d] < -1 || d + H[d] < -1 || H[d] >= tl || d + H[d] >= ql) continue;
+		k = wf_extend1_padded(pts, pqs, H[d], d);
+		if (k == tl - 1 && d + k == ql - 1) {
+			*hit = d, *eq = (k == H[d]);
+			break;
+		}
+		H[d] = k;
+	}
+}
+
+/*
+ * One step: compute the next wavefront (and in the low-memory mode its snapshot ancestry), then extend it. The serial
+ * loop did the two in separate passes, with the band bounds, shrinking and the stop tests in between; none of those
+ * reads anything an extension changes (an extension only moves a diagonal that is inside the matrix further along it,
+ * and stops at its edge), so each part does both for its diagonals with one synchronization per step.
+ */
+typedef struct {
+	int32_t n_parts, lo, hi, tl, ql;
+	int32_t *H, *E1, *F1, *E2, *F2;
+	const int32_t *pHx, *pHo1, *pHo2, *pE1, *pF1, *pE2, *pF2;
+	uint8_t *ax; // traceback bits; 0 for the score-only kernel
+	int32_t is_sf;
+	int32_t *sH, *sE1, *sF1, *sE2, *sF2;
+	const int32_t *sHx, *sHo1, *sHo2, *sE1p, *sF1p, *sE2p, *sF2p;
+	const char *pts, *pqs;
+	int32_t hit[WF_PAR_MAX]; // per part, from wf_ext_range()
+	int8_t eq[WF_PAR_MAX];
+} wf_next_job_t;
+
+static void wf_next_part(void *data, int32_t i)
+{
+	wf_next_job_t *j = (wf_next_job_t*)data;
+	int32_t a, b;
+	if (i >= j->n_parts) return;
+	wf_part(j->lo, j->hi, i, j->n_parts, &a, &b);
+	if (j->ax) wf_next_tb(a, b, j->H, j->E1, j->F1, j->E2, j->F2, j->ax, j->pHx, j->pHo1, j->pHo2, j->pE1, j->pF1, j->pE2, j->pF2);
+	else wf_next_score(a, b, j->H, j->E1, j->F1, j->E2, j->F2, j->pHx, j->pHo1, j->pHo2, j->pE1, j->pF1, j->pE2, j->pF2);
+	if (j->is_sf)
+		wf_next_sf(a, b, j->ax, j->sH, j->sE1, j->sF1, j->sE2, j->sF2, j->sHx, j->sHo1, j->sHo2, j->sE1p, j->sF1p, j->sE2p, j->sF2p);
+	wf_ext_range(j->H, a, b, j->tl, j->pts, j->ql, j->pqs, &j->hit[i], &j->eq[i]);
+}
+
+// Run a step; return the lowest diagonal of the new wavefront to reach the end of the matrix, or INT32_MAX
+static int32_t wf_next_run(wf_par_t *par, wf_next_job_t *j, int8_t *eq)
+{
+	int32_t i, d = INT32_MAX;
+	j->n_parts = wf_par_parts(par, j->hi - j->lo + 1);
+	if (j->n_parts > 1) wf_par_run(par, j->n_parts, wf_next_part, j);
+	else wf_next_part(j, 0);
+	for (i = 0; i < j->n_parts; ++i)
+		if (j->hit[i] < d) d = j->hit[i], *eq = j->eq[i];
+	return d;
+}
+
+/*
  * Core algorithm
  */
-static void wf_next_basic(void *km, void *km_tb, const mwf_opt_t *opt, wf_stripe_t *wf, wf_tb_t *tb, int32_t lo, int32_t hi)
+static int32_t wf_next_basic(void *km, void *km_tb, const mwf_opt_t *opt, wf_par_t *par, wf_stripe_t *wf, wf_tb_t *tb, int32_t lo, int32_t hi,
+							 int32_t tl, const char *pts, int32_t ql, const char *pqs, int8_t *eq)
 {
-	int32_t *H, *E1, *E2, *F1, *F2;
-	const int32_t *pHx, *pHo1, *pHo2, *pE1, *pE2, *pF1, *pF2;
-	wf_next_prep(km, opt, wf, lo, hi, &H, &E1, &F1, &E2, &F2, &pHx, &pHo1, &pHo2, &pE1, &pF1, &pE2, &pF2);
-	if (tb) {
-		uint8_t *ax;
-		ax = wf_tb_add(km_tb, tb, lo, hi)->x - lo;
-		wf_next_tb(lo, hi, H, E1, F1, E2, F2, ax, pHx, pHo1, pHo2, pE1, pF1, pE2, pF2);
-	} else {
-		wf_next_score(lo, hi, H, E1, F1, E2, F2, pHx, pHo1, pHo2, pE1, pF1, pE2, pF2);
-	}
-	if (H[lo] >= -1 || E1[lo] >= -1 || F1[lo] >= -1 || E2[lo] >= -1 || F2[lo] >= -1) wf->lo = lo;
-	if (H[hi] >= -1 || E1[hi] >= -1 || F1[hi] >= -1 || E2[hi] >= -1 || F2[hi] >= -1) wf->hi = hi;
+	int32_t d;
+	wf_next_job_t j;
+	memset(&j, 0, offsetof(wf_next_job_t, hit));
+	j.lo = lo, j.hi = hi, j.tl = tl, j.ql = ql, j.pts = pts, j.pqs = pqs;
+	wf_next_prep(km, opt, wf, lo, hi, &j.H, &j.E1, &j.F1, &j.E2, &j.F2, &j.pHx, &j.pHo1, &j.pHo2, &j.pE1, &j.pF1, &j.pE2, &j.pF2);
+	if (tb) j.ax = wf_tb_add(km_tb, tb, lo, hi)->x - lo;
+	d = wf_next_run(par, &j, eq);
+	if (j.H[lo] >= -1 || j.E1[lo] >= -1 || j.F1[lo] >= -1 || j.E2[lo] >= -1 || j.F2[lo] >= -1) wf->lo = lo;
+	if (j.H[hi] >= -1 || j.E1[hi] >= -1 || j.F1[hi] >= -1 || j.E2[hi] >= -1 || j.F2[hi] >= -1) wf->hi = hi;
+	return d;
 }
 
 static uint32_t *wf_traceback(void *km, const mwf_opt_t *opt, wf_tb_t *tb, int32_t t_end, const char *ts, int32_t q_end, const char *qs, int32_t last, int32_t *n_cigar)
@@ -486,9 +749,11 @@ static uint32_t *wf_traceback(void *km, const mwf_opt_t *opt, wf_tb_t *tb, int32
 }
 
 // pts and pqs MUST BE padded with wf_pad_str()
-static void mwf_wfa_core(void *km, const mwf_opt_t *opt, int32_t tl, const char *pts, int32_t ql, const char *pqs, int32_t n_seg, wf_chkpt_t *seg, mwf_rst_t *r)
+static void mwf_wfa_core(void *km, const mwf_opt_t *opt, wf_par_t *par, int32_t tl, const char *pts, int32_t ql, const char *pqs, int32_t n_seg, wf_chkpt_t *seg, mwf_rst_t *r)
 {
-	int32_t max_pen, sid, is_tb = !!(opt->flag&MWF_F_CIGAR), last_state = 0, stopped = 0;
+	int32_t max_pen, sid, d, is_tb = !!(opt->flag&MWF_F_CIGAR), last_state = 0, stopped = 0;
+	int8_t eq = 0;
+	wf_slice_t *p;
 	wf_stripe_t *wf;
 	wf_tb_t tb = {0,0,0};
 	void *km_tb, *km_st;
@@ -503,29 +768,17 @@ static void mwf_wfa_core(void *km, const mwf_opt_t *opt, int32_t tl, const char 
 	assert(pts);
 
 	sid = 0;
-	while (1) {
-		wf_slice_t *p = &wf->a[wf->top];
-		int32_t d, lo, hi, *H = p->H;
-		for (d = p->lo; d <= p->hi; ++d) {
-			int32_t k = 0;
-			if (H[d] < -1 || d + H[d] < -1 || H[d] >= tl || d + H[d] >= ql) continue;
-			k = wf_extend1_padded(pts, pqs, H[d], d);
-			//fprintf(stderr, "[s=%d] [%d,%d]:%d %d->%d,%d,%d,%d,%d\n", wf->s, p->lo, p->hi, d, H[d], k, wf->a[wf->top].E1[d], wf->a[wf->top].F1[d], wf->a[wf->top].E2[d], wf->a[wf->top].F2[d]);
-			if (k == tl - 1 && d + k == ql - 1) {
-				if (k == H[d] && is_tb)
-					last_state = tb.a[tb.n-1].x[d - tb.a[tb.n-1].lo] & 7;
-				break;
-			}
-			H[d] = k;
-		}
-		if (d <= p->hi) break;
+	p = &wf->a[wf->top];
+	wf_ext_range(p->H, p->lo, p->hi, tl, pts, ql, pqs, &d, &eq); // the first wavefront
+	while (d == INT32_MAX) { // until a diagonal reaches the end of the matrix
+		int32_t lo, hi;
 		if (is_tb && seg && sid < n_seg && seg[sid].s == wf->s) {
 			assert(seg[sid].d >= wf->lo && seg[sid].d <= wf->hi);
 			wf->lo = wf->hi = seg[sid++].d;
 		}
 		lo = wf->lo > -tl? wf->lo - 1 : -tl;
 		hi = wf->hi <  ql? wf->hi + 1 :  ql;
-		wf_next_basic(km_st, km_tb, opt, wf, is_tb? &tb : 0, lo, hi);
+		d = wf_next_basic(km_st, km_tb, opt, par, wf, is_tb? &tb : 0, lo, hi, tl, pts, ql, pqs, &eq);
 		if ((wf->s&0xff) == 0) wf_stripe_shrink(wf, tl, ql);
 		r->n_iter += hi - lo + 1;
 		if ((opt->max_iter > 0 && r->n_iter > opt->max_iter) || (opt->max_s > 0 && wf->s > opt->max_s)) {
@@ -533,6 +786,8 @@ static void mwf_wfa_core(void *km, const mwf_opt_t *opt, int32_t tl, const char 
 			break;
 		}
 	}
+	if (!stopped && eq && is_tb)
+		last_state = tb.a[tb.n-1].x[d - tb.a[tb.n-1].lo] & 7;
 	r->s = stopped? -1 : wf->s;
 	if (is_tb && !stopped)
 		r->cigar = wf_traceback(km, opt, &tb, tl-1, pts, ql-1, pqs, last_state, &r->n_cigar);
@@ -601,18 +856,22 @@ static void wf_snapshot_free(void *km, wf_sss_t *sss)
 	kfree(km, sss->a);
 }
 
-static void wf_next_seg(void *km, const mwf_opt_t *opt, uint8_t *xbuf, wf_stripe_t *wf, wf_stripe_t *sf, int32_t lo, int32_t hi)
+static int32_t wf_next_seg(void *km, const mwf_opt_t *opt, wf_par_t *par, uint8_t *xbuf, wf_stripe_t *wf, wf_stripe_t *sf, int32_t lo, int32_t hi,
+						   int32_t tl, const char *pts, int32_t ql, const char *pqs)
 {
-	int32_t *H, *E1, *E2, *F1, *F2;
-	const int32_t *pHx, *pHo1, *pHo2, *pE1, *pE2, *pF1, *pF2;
-	uint8_t *ax = xbuf - lo;
-
-	wf_next_prep(km, opt, wf, lo, hi, &H, &E1, &F1, &E2, &F2, &pHx, &pHo1, &pHo2, &pE1, &pF1, &pE2, &pF2);
-	wf_next_tb(lo, hi, H, E1, F1, E2, F2, ax, pHx, pHo1, pHo2, pE1, pF1, pE2, pF2);
-	wf_next_prep(km, opt, sf, lo, hi, &H, &E1, &F1, &E2, &F2, &pHx, &pHo1, &pHo2, &pE1, &pF1, &pE2, &pF2);
-	wf_next_sf(lo, hi, ax, H, E1, F1, E2, F2, pHx, pHo1, pHo2, pE1, pF1, pE2, pF2);
-	if (H[lo] >= -1 || E1[lo] >= -1 || F1[lo] >= -1 || E2[lo] >= -1 || F2[lo] >= -1) wf->lo = lo;
-	if (H[hi] >= -1 || E1[hi] >= -1 || F1[hi] >= -1 || E2[hi] >= -1 || F2[hi] >= -1) wf->hi = hi;
+	int32_t d;
+	int8_t eq;
+	wf_next_job_t j;
+	memset(&j, 0, offsetof(wf_next_job_t, hit));
+	j.lo = lo, j.hi = hi, j.ax = xbuf - lo, j.is_sf = 1, j.tl = tl, j.ql = ql, j.pts = pts, j.pqs = pqs;
+	// both stripes get their new slice first; the traceback bits of a diagonal (ax) are then all its ancestry needs
+	wf_next_prep(km, opt, wf, lo, hi, &j.H, &j.E1, &j.F1, &j.E2, &j.F2, &j.pHx, &j.pHo1, &j.pHo2, &j.pE1, &j.pF1, &j.pE2, &j.pF2);
+	wf_next_prep(km, opt, sf, lo, hi, &j.sH, &j.sE1, &j.sF1, &j.sE2, &j.sF2, &j.sHx, &j.sHo1, &j.sHo2, &j.sE1p, &j.sF1p, &j.sE2p, &j.sF2p);
+	d = wf_next_run(par, &j, &eq);
+	// the bounds are tested on the ancestry stripe's new slice, as they always were here
+	if (j.sH[lo] >= -1 || j.sE1[lo] >= -1 || j.sF1[lo] >= -1 || j.sE2[lo] >= -1 || j.sF2[lo] >= -1) wf->lo = lo;
+	if (j.sH[hi] >= -1 || j.sE1[hi] >= -1 || j.sF1[hi] >= -1 || j.sE2[hi] >= -1 || j.sF2[hi] >= -1) wf->hi = hi;
+	return d;
 }
 
 static wf_chkpt_t *wf_traceback_seg(void *km, wf_sss_t *sss, int32_t last, int32_t *n_seg)
@@ -638,9 +897,11 @@ static wf_chkpt_t *wf_traceback_seg(void *km, wf_sss_t *sss, int32_t last, int32
 	return seg;
 }
 
-wf_chkpt_t *mwf_wfa_seg(void *km, const mwf_opt_t *opt, int32_t tl, const char *pts, int32_t ql, const char *pqs, int32_t *n_seg_)
+static wf_chkpt_t *mwf_wfa_seg(void *km, const mwf_opt_t *opt, wf_par_t *par, int32_t tl, const char *pts, int32_t ql, const char *pqs, int32_t *n_seg_)
 {
-	int32_t max_pen, last, n_seg;
+	int32_t max_pen, last, n_seg, d;
+	int8_t eq;
+	wf_slice_t *p;
 	wf_stripe_t *wf, *sf;
 	wf_sss_t sss = {0,0,0};
 	uint8_t *xbuf;
@@ -656,27 +917,18 @@ wf_chkpt_t *mwf_wfa_seg(void *km, const mwf_opt_t *opt, int32_t tl, const char *
 	sf = wf_stripe_init(km_st, max_pen);
 	assert(pts);
 
-	while (1) {
-		wf_slice_t *p = &wf->a[wf->top];
-		int32_t d, lo, hi, *H = p->H;
-		for (d = p->lo; d <= p->hi; ++d) {
-			int32_t k;
-			if (H[d] < -1 || d + H[d] < -1 || H[d] >= tl || d + H[d] >= ql) continue;
-			k = wf_extend1_padded(pts, pqs, H[d], d);
-			if (k == tl - 1 && d + k == ql - 1) {
-				last = sf->a[sf->top].H[d];
-				break;
-			}
-			H[d] = k;
-		}
-		if (d <= p->hi) break;
+	p = &wf->a[wf->top];
+	wf_ext_range(p->H, p->lo, p->hi, tl, pts, ql, pqs, &d, &eq); // the first wavefront
+	while (d == INT32_MAX) { // until a diagonal reaches the end of the matrix
+		int32_t lo, hi;
 		lo = wf->lo > -tl? wf->lo - 1 : -tl;
 		hi = wf->hi <  ql? wf->hi + 1 :  ql;
 		if ((wf->s + 1) % opt->step == 0)
 			wf_snapshot(km_st, &sss, sf);
-		wf_next_seg(km_st, opt, xbuf, wf, sf, lo, hi);
+		d = wf_next_seg(km_st, opt, par, xbuf, wf, sf, lo, hi, tl, pts, ql, pqs);
 		if ((wf->s&0xff) == 0) wf_stripe_shrink(wf, tl, ql);
 	}
+	last = sf->a[sf->top].H[d];
 	seg = wf_traceback_seg(km, &sss, last, &n_seg);
 	if (km_st == 0) {
 		wf_snapshot_free(km_st, &sss);
@@ -791,7 +1043,7 @@ static int wf_ngap(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, i
 	return 1;
 }
 
-void mwf_wfa_exact(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r)
+static void wf_wfa_exact(void *km, const mwf_opt_t *opt, wf_par_t *par, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r)
 {
 	int32_t n_seg = 0;
 	wf_chkpt_t *seg = 0;
@@ -800,10 +1052,18 @@ void mwf_wfa_exact(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, i
 	if (wf_ngap(km, opt, tl, ts, ql, qs, r)) return;
 	wf_pad_str(km, tl, ts, ql, qs, &pts, &pqs);
 	if (opt->step > 0)
-		seg = mwf_wfa_seg(km, opt, tl, pts, ql, pqs, &n_seg);
-	mwf_wfa_core(km, opt, tl, pts, ql, pqs, n_seg, seg, r);
+		seg = mwf_wfa_seg(km, opt, par, tl, pts, ql, pqs, &n_seg);
+	mwf_wfa_core(km, opt, par, tl, pts, ql, pqs, n_seg, seg, r);
 	kfree(km, seg);
 	kfree(km, pts);
+}
+
+void mwf_wfa_exact(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r)
+{
+	wf_par_t par;
+	wf_par_init(&par, opt);
+	wf_wfa_exact(km, opt, &par, tl, ts, ql, qs, r);
+	wf_par_destroy(&par);
 }
 
 /*
@@ -973,7 +1233,7 @@ static int32_t wf_chain_anchors(void *km, const mwf_opt_t *opt, int32_t tl, cons
 }
 
 // Close the gaps between anchors. Without anchors, this is the exact alignment of the whole gap.
-static void wf_chain_core(void *km, void *km_wfa, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, int32_t n_a, const uint64_t *a, mwf_rst_t *r)
+static void wf_chain_core(void *km, void *km_wfa, const mwf_opt_t *opt, wf_par_t *par, int32_t tl, const char *ts, int32_t ql, const char *qs, int32_t n_a, const uint64_t *a, mwf_rst_t *r)
 {
 	int32_t i, x0, y0;
 	wf_cigar_t c = {0,0,0};
@@ -999,9 +1259,9 @@ static void wf_chain_core(void *km, void *km_wfa, const mwf_opt_t *opt, int32_t 
 				if (opt->step > 0 && opt->sub_iter > 0) { // try the standard mode first; it gives the same alignment when it finishes
 					mwf_opt_t opt1 = *opt;
 					opt1.step = 0, opt1.max_iter = opt->sub_iter;
-					mwf_wfa_exact(km_wfa, &opt1, x1 - x0, &ts[x0], y1 - y0, &qs[y0], &q);
+					wf_wfa_exact(km_wfa, &opt1, par, x1 - x0, &ts[x0], y1 - y0, &qs[y0], &q);
 				}
-				if (q.s < 0) mwf_wfa_exact(km_wfa, opt, x1 - x0, &ts[x0], y1 - y0, &qs[y0], &q);
+				if (q.s < 0) wf_wfa_exact(km_wfa, opt, par, x1 - x0, &ts[x0], y1 - y0, &qs[y0], &q);
 				if (opt->flag&MWF_F_CIGAR)
 					wf_cigar_push(km, &c, q.n_cigar, q.cigar);
 				r->s += q.s;
@@ -1025,12 +1285,15 @@ void mwf_wfa_chain(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, i
 	int32_t n_a;
 	uint64_t *a;
 	void *km_wfa;
+	wf_par_t par;
 
+	wf_par_init(&par, opt);
 	km_wfa = !(opt->flag&MWF_F_NO_KALLOC)? km_init2(km, 0) : 0;
 	n_a = wf_chain_anchors(km_wfa, opt, tl, ts, ql, qs, &a);
-	wf_chain_core(km, km_wfa, opt, tl, ts, ql, qs, n_a, a, r);
+	wf_chain_core(km, km_wfa, opt, &par, tl, ts, ql, qs, n_a, a, r);
 	if (km_wfa == 0) kfree(km_wfa, a);
 	km_destroy(km_wfa);
+	wf_par_destroy(&par);
 }
 
 static inline int64_t wf_gap_pen(const mwf_opt_t *opt, int32_t len)
@@ -1045,19 +1308,22 @@ void mwf_wfa_auto(void *km, const mwf_opt_t *opt0, int32_t tl, const char *ts, i
 	int32_t n_a = -1;
 	uint64_t *a = 0;
 	void *km_wfa;
+	wf_par_t par;
 
+	wf_par_init(&par, &opt);
 	km_wfa = !(opt.flag&MWF_F_NO_KALLOC)? km_init2(km, 0) : 0;
 	opt.step = 0, opt.max_iter = 100000000;
 	if ((wf_gap_pen(&opt, tl) + wf_gap_pen(&opt, ql)) * (tl + ql + 1) > opt.max_iter) // exact WFA may exceed max_iter; chain first
 		n_a = wf_chain_anchors(km_wfa, &opt, tl, ts, ql, qs, &a);
 	if (n_a == 0) memset(r, 0, sizeof(*r)), r->s = -1; // no anchors: the chain mode is the exact alignment anyway; skip the capped attempt
-	else mwf_wfa_exact(km, &opt, tl, ts, ql, qs, r);
+	else wf_wfa_exact(km, &opt, &par, tl, ts, ql, qs, r);
 	if (r->s < 0) {
 		if (n_a < 0) n_a = wf_chain_anchors(km_wfa, &opt, tl, ts, ql, qs, &a);
 		if (opt.flag & MWF_F_CIGAR) opt.step = 5000;
 		opt.max_iter = -1;
-		wf_chain_core(km, km_wfa, &opt, tl, ts, ql, qs, n_a, a, r);
+		wf_chain_core(km, km_wfa, &opt, &par, tl, ts, ql, qs, n_a, a, r);
 	}
 	if (km_wfa == 0) kfree(km_wfa, a);
 	km_destroy(km_wfa);
+	wf_par_destroy(&par);
 }
