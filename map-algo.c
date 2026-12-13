@@ -831,7 +831,7 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	}
 	nt_dbg = mg_par_threads(b, opt, qlen_sum);
 	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, opt->gdp_max_iter,
-						   opt->gdp_first, n_segs, seq_cat, nt_dbg); // the gap-count threshold is inside
+						   opt->gdp_first, !!(opt->flag & MG_M_GDP_LAG_FIRST), n_segs, seq_cat, nt_dbg); // the gap-count threshold is inside
 	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 4, qname, b->dbg_off, qlen_sum, nt_dbg);
 	gcs[0]->rep_len = rep_len;
 	kfree(b->km, a);

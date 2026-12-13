@@ -30,6 +30,7 @@
 #define MG_M_SKIP_GCHECK  0x2000000
 #define MG_M_CIGAR        0x4000000
 #define MG_M_NO_DS        0x8000000
+#define MG_M_GDP_LAG_FIRST 0x10000000 // --gdp-lag-first: the first bridging search is the lag-pruned one, without --gdp-drop
 
 #define MG_G_NONE         0
 #define MG_G_GGSIMPLE     1

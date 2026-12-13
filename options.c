@@ -152,6 +152,16 @@ int mg_opt_check(const mg_idxopt_t *io, const mg_mapopt_t *mo, const mg_ggopt_t 
 			fprintf(stderr, "[ERROR]\033[1;31m --gdp-max-iter and --gdp-first must be non-negative\033[0m\n");
 		return -1;
 	}
+	if ((mo->flag & MG_M_GDP_LAG_FIRST) && mo->gdp_first <= 0) {
+		if (mg_verbose >= 1)
+			fprintf(stderr, "[ERROR]\033[1;31m --gdp-lag-first needs --gdp-first\033[0m\n");
+		return -1;
+	}
+	if ((mo->flag & MG_M_GDP_LAG_FIRST) && mo->gdp_drop <= 0) {
+		if (mg_verbose >= 1)
+			fprintf(stderr, "[ERROR]\033[1;31m --gdp-lag-first needs a positive --gdp-drop\033[0m\n");
+		return -1;
+	}
 	if (go->ggs_cut_win <= 0 || go->ggs_cut_gap <= 0 || go->ggs_cut_desert <= 0 || go->ggs_cut_seg < 0 || go->ggs_cut_reach < 0
 		|| go->ggs_cut_sv_mult < 0.0f || go->ggs_cut_win > 10000000 || go->ggs_piece_len / 4 < go->ggs_cut_win) {
 		if (mg_verbose >= 1)

@@ -806,6 +806,7 @@ typedef struct {
 	int32_t n_seg, n_llc, m_llc, n_a;
 	int64_t max_iter; // GWFA gives up after this many iterations; 0 for no cap
 	int64_t first_iter;  // if > 0: search without pruning first, for at most this many iterations; the pruned search only if that hits the cap
+	int32_t first_lag;   // with first_iter: the first search is the lag-pruned one without drop_inf, not the unpruned one
 	mg_llchain_t *llc;
 } bridge_aux_t;
 
@@ -976,6 +977,9 @@ static void bridge_gwfa1(bridge_aux_t *aux, const gfa_edopt_t *opt, int32_t gdp_
  * and shortest-k bridges the gap with a path that leaves the whole array to be inserted again. An unpruned search is exact
  * (the smallest edit distance, or none within gdp_max_ed) but its wavefront can grow without bound, so first_iter caps
  * it: it searches without pruning first and keeps that answer unless the search hit its cap.
+ * With first_lag, the first search is instead the default lag-pruned one, without drop_inf (the search of --gdp-max-iter
+ * alone, capped at first_iter), and the search with drop_inf runs only on the gaps where it hits that cap. Where the
+ * lag-pruned search returns a path within first_iter, or fails below it, the result is the default's.
  */
 static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max_ed, int32_t gdp_drop, const mg_lchain_t *l0, const mg_lchain_t *l1, int32_t *ed)
 {
@@ -993,9 +997,11 @@ static int32_t bridge_gwfa(bridge_aux_t *aux, int32_t kmer_size, int32_t gdp_max
 	gfa_edopt_init(&opt);
 	opt.traceback = 1, opt.max_chk = 1000, opt.bw_dyn = 1000, opt.max_lag = gdp_max_ed/2;
 	opt.i_term = aux->max_iter, opt.drop_inf = gdp_drop;
-	if (aux->first_iter > 0) { // unpruned first: final unless it hit the cap (a failure below the cap means no path within gdp_max_ed)
+	if (aux->first_iter > 0) { // the first search is final unless it hit its cap (unpruned, a failure below the cap means no path within gdp_max_ed)
 		gfa_edopt_t o1 = opt;
-		o1.max_lag = 0, o1.i_term = aux->first_iter;
+		o1.i_term = aux->first_iter;
+		if (aux->first_lag) o1.drop_inf = 0; // the default lag-pruned search
+		else o1.max_lag = 0;
 		bridge_gwfa1(aux, &o1, gdp_max_ed, qs, qe, v0, end0, v1, end1, &r);
 		if (r.s >= 0 || r.n_iter <= o1.i_term) done = 1;
 		else n_iter_other += r.n_iter;
@@ -1170,7 +1176,7 @@ static inline uint32_t gchain_hash(uint32_t hash, const mg_lchain_t *lc, int32_t
 // With n_threads > 1 the gaps between different segments are searched in parallel; the result does not depend on n_threads.
 mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_edseq_t *es, int32_t n_u, const uint64_t *u,
 							mg_lchain_t *lc, const mg128_t *a, uint32_t hash, int32_t min_gc_cnt, int32_t min_gc_score,
-							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int64_t gdp_first, int32_t n_seg, const char *qseq, int n_threads)
+							int32_t gdp_max_ed, int32_t gdp_drop, int64_t gdp_max_iter, int64_t gdp_first, int gdp_first_lag, int32_t n_seg, const char *qseq, int n_threads)
 {
 	mg_gchains_t *gc;
 	int32_t i, j, k, st, kmer_size, par, n_task = 0, m_task = 0, ti = 0, nt = 0;
@@ -1226,7 +1232,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 			if (nt > n_task) nt = n_task;
 			KCALLOC(km, waux, nt);
 			for (i = 0; i < nt; ++i)
-				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter, waux[i].first_iter = gdp_first;
+				waux[i].g = g, waux[i].es = es, waux[i].n_seg = n_seg, waux[i].qseq = qseq, waux[i].max_iter = gdp_max_iter, waux[i].first_iter = gdp_first, waux[i].first_lag = gdp_first_lag;
 			memset(&bp, 0, sizeof(bp));
 			bp.kmer_size = kmer_size, bp.gdp_max_ed = gdp_max_ed, bp.gdp_drop = gdp_drop, bp.lc = lc, bp.task = task, bp.aux = waux;
 			if (nt > 1) kt_for(nt, bridge_worker, &bp, n_task);
@@ -1237,7 +1243,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 
 	// core loop (Phase C when par)
 	memset(&aux, 0, sizeof(aux));
-	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter, aux.first_iter = gdp_first;
+	aux.km = km, aux.g = g, aux.es = es, aux.n_seg = n_seg, aux.qseq = qseq, aux.max_iter = gdp_max_iter, aux.first_iter = gdp_first, aux.first_lag = gdp_first_lag;
 	for (i = k = 0, st = 0, aux.n_a = 0; i < n_u; ++i) {
 		int32_t n_a0 = aux.n_a, n_llc0 = aux.n_llc, nui = (int32_t)u[i];
 		if (keep[i]) {
