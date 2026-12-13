@@ -56,6 +56,7 @@ static ko_longopt_t long_options[] = {
 	{ "par-align",    ko_no_argument,       333 },
 	{ "no-par-align", ko_no_argument,       340 },
 	{ "wfa-pen",      ko_required_argument, 334 },
+	{ "wfa-n-run",    ko_required_argument, 359 },
 	{ "gc-max-del",   ko_required_argument, 335 },
 	{ "gc-del-cap",   ko_required_argument, 336 },
 	{ "gc-mask",      ko_required_argument, 337 },
@@ -219,6 +220,10 @@ int main(int argc, char *argv[])
 				return 1;
 			}
 		}
+		else if (c == 359) { // --wfa-n-run
+			int64_t x = mm_parse_num(o.arg);
+			opt.wfa_n_run = x < 0 || x > INT32_MAX? -1 : x; // rejected by mg_opt_check()
+		}
 		else if (c == 335) { // --gc-max-del
 			int64_t x = mm_parse_num(o.arg);
 			opt.gc_max_del = x < 0 || x > INT32_MAX? -1 : x; // rejected by mg_opt_check()
@@ -347,6 +352,10 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --wfa-pen X,O1,E1[,O2,E2]\n");
 		fprintf(fp_help, "                 base-alignment penalties: mismatch, then gap open/extend of the two affine pieces (match is 0);\n");
 		fprintf(fp_help, "                 alignment time grows with their size [%d,%d,%d,%d,%d]\n", opt.wfa_x, opt.wfa_o1, opt.wfa_e1, opt.wfa_o2, opt.wfa_e2);
+		fprintf(fp_help, "    --wfa-n-run NUM\n");
+		fprintf(fp_help, "                 don't base-align an anchor gap whose target has a run of NUM or more N: the whole gap between the\n");
+		fprintf(fp_help, "                 two anchors, any sequence in it that is not N included, is left unaligned (one deletion, one\n");
+		fprintf(fp_help, "                 insertion), apart from the right anchor's k-mer; 0 for off [%d]\n", opt.wfa_n_run);
 		fprintf(fp_help, "    -j FLOAT     expected sequence divergence [%g]\n", opt.div);
 		fprintf(fp_help, "    -g NUM       stop chain enlongation if there are no minimizers in INT-bp [%d]\n", opt.max_gap);
 		fprintf(fp_help, "    -F NUM       max fragment length (effective with -xsr or in the fragment mode) [%d]\n", opt.max_frag_len);

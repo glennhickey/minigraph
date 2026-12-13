@@ -93,6 +93,7 @@ typedef struct {
 	int min_cov_mapq, min_cov_blen;
 	int lc_threads; // 0 for auto: # threads for chaining, bridging and (with par_align) base-aligning one query sequence
 	int wfa_x, wfa_o1, wfa_e1, wfa_o2, wfa_e2; // base-alignment (-c) penalties: mismatch and the two affine gap pieces
+	int wfa_n_run; // base alignment (-c): a gap whose target has a run of at least this many N is not aligned but deleted and inserted whole; 0 for off
 } mg_mapopt_t;
 
 typedef struct {
