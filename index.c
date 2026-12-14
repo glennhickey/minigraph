@@ -1,13 +1,10 @@
 #include <string.h>
 #include <assert.h>
-#include <zlib.h>
 #include "mgpriv.h"
 #include "khashl.h"
 #include "kthread.h"
 #include "kvec-km.h"
 #include "sys.h"
-#include "kseq.h"
-KSTREAM_INIT(gzFile, gzread, 65536)
 
 #define idx_hash(a) ((a)>>1)
 #define idx_eq(a, b) ((a)>>1 == (b)>>1)
@@ -44,7 +41,6 @@ void mg_idx_destroy(mg_idx_t *gi)
 		free(gi->B);
 	}
 	gfa_edseq_destroy(gi->n_seg, gi->es);
-	mg_skipm_destroy(gi->sm);
 	free(gi->occ.a);
 	free(gi);
 }
@@ -162,184 +158,6 @@ void *mg_idx_a2h(void *km, int32_t n_a, mg128_t *a, int suflen, uint64_t **q_, i
 	}
 	assert(N == start_q);
 	return h;
-}
-
-/********************************
- * Reference intervals left out *
- ********************************/
-
-/*
- * Graph generation can leave reference intervals, such as the satellite arrays of centromeres, out of
- * mapping (--ggs-skip).  A query then has no anchors in them: it is not chained or aligned through them,
- * and adds no event inside them, while it maps as before elsewhere.  The whole graph is still indexed, so
- * every minimizer keeps its occurrence count and the repeat threshold (occ_max1) is the one without
- * --ggs-skip; only the hits inside the intervals are dropped, after the threshold, when seeds are collected.
- * (Leaving them out of the index instead would make the copies of a repeat outside the intervals look rare:
- * skipping the core of an array but not its flanks gave the query's whole array anchors to the flanks.)
- * A hit on a reference (rank-0) segment is left out if the minimizer ends inside an interval.  A
- * non-reference segment is left out if the non-reference segments it is linked to through non-reference
- * segments only attach to the reference at bases inside intervals: the alleles of a bubble within an array,
- * but not those of one reaching past its ends.  An interval's name is a reference sequence's stable
- * name, or its last field after '#' or '|' (chr1 for CHM13#0#chr1).
- */
-
-typedef struct {
-	char *name;
-	int32_t st, en;
-} mg_skip1_t;
-
-struct mg_skip_s {
-	int32_t n;
-	mg_skip1_t *a;
-};
-
-mg_skip_t *mg_skip_read(const char *fn)
-{
-	gzFile fp;
-	kstream_t *ks;
-	kstring_t s = {0,0,0};
-	int dret, m = 0, lineno = 0, err = 0;
-	mg_skip_t *sk;
-
-	if ((fp = gzopen(fn, "r")) == 0) return 0;
-	ks = ks_init(fp);
-	KCALLOC(0, sk, 1);
-	while (ks_getuntil(ks, KS_SEP_LINE, &s, &dret) >= 0) {
-		char *p, *q, *name;
-		long st, en, l_name;
-		++lineno;
-		if (s.l == 0 || s.s[0] == '#' || strncmp(s.s, "track", 5) == 0 || strncmp(s.s, "browser", 7) == 0) continue;
-		for (p = s.s; *p && *p != '\t'; ++p) {}
-		if (*p == 0) { err = 1; break; }
-		*p++ = 0, name = s.s, l_name = p - s.s; // with the NUL
-		st = strtol(p, &q, 10);
-		if (q == p || *q != '\t') { err = 1; break; }
-		p = q + 1;
-		en = strtol(p, &q, 10);
-		if (q == p || (*q != 0 && *q != '\t') || st < 0 || en > INT32_MAX || st > en) { err = 1; break; }
-		if (st == en) continue;
-		if (sk->n == m) {
-			m = m? m<<1 : 16;
-			KREALLOC(0, sk->a, m);
-		}
-		KMALLOC(0, sk->a[sk->n].name, l_name);
-		memcpy(sk->a[sk->n].name, name, l_name);
-		sk->a[sk->n].st = st, sk->a[sk->n++].en = en;
-	}
-	free(s.s);
-	ks_destroy(ks);
-	gzclose(fp);
-	if (err) {
-		if (mg_verbose >= 1)
-			fprintf(stderr, "[E::%s] line %d of '%s' is not BED (name, start, end)\n", __func__, lineno, fn);
-		mg_skip_destroy(sk);
-		return 0;
-	}
-	return sk;
-}
-
-void mg_skip_destroy(mg_skip_t *sk)
-{
-	int32_t i;
-	if (sk == 0) return;
-	for (i = 0; i < sk->n; ++i) free(sk->a[i].name);
-	free(sk->a);
-	free(sk);
-}
-
-static int32_t uf_find(int32_t *p, int32_t x);
-
-void mg_skipm_destroy(mg_skipm_t *sm)
-{
-	int32_t i;
-	if (sm == 0) return;
-	for (i = 0; i < sm->n_sseq; ++i) free(sm->iv[i]);
-	free(sm->iv); free(sm->n_iv); free(sm->mark); free(sm);
-}
-
-mg_skipm_t *mg_skipm_init(const gfa_t *g, const mg_skip_t *sk)
-{
-	mg_skipm_t *sm;
-	int32_t i, j, n_seg1 = 0, n_cut = 0, n_seg2 = 0, n_used = 0, *par;
-	int64_t t, len1 = 0, len2 = 0;
-	uint8_t *att, *used;
-
-	KCALLOC(0, sm, 1);
-	sm->n_sseq = g->n_sseq;
-	KCALLOC(0, sm->mark, g->n_seg);
-	KCALLOC(0, sm->n_iv, g->n_sseq);
-	KCALLOC(0, sm->iv, g->n_sseq);
-	KCALLOC(0, used, sk->n);
-	for (i = 0; i < (int32_t)g->n_sseq; ++i) { // the intervals on each reference sequence
-		const char *name = g->sseq[i].name, *base = name, *p;
-		int32_t n = 0, k;
-		uint64_t *a;
-		if (g->sseq[i].rank != 0) continue;
-		for (p = name; *p; ++p)
-			if (*p == '#' || *p == '|') base = p + 1;
-		KMALLOC(0, a, sk->n + 1);
-		for (j = 0; j < sk->n; ++j)
-			if (strcmp(sk->a[j].name, name) == 0 || strcmp(sk->a[j].name, base) == 0)
-				a[n++] = (uint64_t)sk->a[j].st<<32 | sk->a[j].en, used[j] = 1;
-		radix_sort_gfa64(a, a + n);
-		for (j = 1, k = 0; j < n; ++j) { // merge overlapping and adjacent intervals
-			if (a[j]>>32 <= (uint32_t)a[k]) {
-				if ((uint32_t)a[j] > (uint32_t)a[k]) a[k] = a[k]>>32<<32 | (uint32_t)a[j];
-			} else a[++k] = a[j];
-		}
-		sm->n_iv[i] = n? k + 1 : 0, sm->iv[i] = a;
-	}
-	for (j = 0; j < sk->n; ++j) n_used += used[j];
-	free(used);
-
-	for (i = 0; i < (int32_t)g->n_seg; ++i) { // reference segments: all inside an interval, or cut by one
-		const gfa_seg_t *s = &g->seg[i];
-		const uint64_t *a;
-		int32_t k, n;
-		if (s->rank != 0 || s->snid < 0 || sm->n_iv[s->snid] == 0) continue;
-		a = sm->iv[s->snid], n = sm->n_iv[s->snid];
-		k = mg_skipm_first(a, n, s->soff);
-		if (k == n || (int64_t)(a[k]>>32) >= (int64_t)s->soff + s->len) continue;
-		if ((int64_t)(a[k]>>32) <= s->soff && (int64_t)(uint32_t)a[k] >= (int64_t)s->soff + s->len)
-			sm->mark[i] = 1, ++n_seg1, len1 += s->len;
-		else sm->mark[i] = 2, ++n_cut;
-	}
-
-	// non-reference segments, by the groups linked through non-reference segments: bit 1 of att[] if a group
-	// attaches to the reference, bit 2 if at a position outside every interval. A link attaches at the base of
-	// the reference segment next to it, so an allele inside an array is left out even if a segment it attaches to
-	// reaches past the array's end.
-	KMALLOC(0, par, g->n_seg);
-	KCALLOC(0, att, g->n_seg);
-	for (i = 0; i < (int32_t)g->n_seg; ++i) par[i] = i;
-	for (t = 0; t < (int64_t)g->n_arc; ++t) {
-		int32_t x = gfa_arc_head(g->arc[t])>>1, y = gfa_arc_tail(g->arc[t])>>1;
-		if (g->arc[t].del || g->seg[x].rank == 0 || g->seg[y].rank == 0) continue;
-		x = uf_find(par, x), y = uf_find(par, y);
-		if (x != y) par[x < y? y : x] = x < y? x : y;
-	}
-	for (t = 0; t < (int64_t)g->n_arc; ++t) {
-		uint32_t v = gfa_arc_head(g->arc[t]), w = gfa_arc_tail(g->arc[t]);
-		int32_t x = v>>1, y = w>>1, pos, in = 0;
-		const gfa_seg_t *s;
-		if (g->arc[t].del || (g->seg[x].rank == 0) == (g->seg[y].rank == 0)) continue;
-		if (g->seg[x].rank == 0) s = &g->seg[x], pos = (v&1)? s->soff : s->soff + s->len - 1, x = y; // leaves the reference at v's end
-		else s = &g->seg[y], pos = (w&1)? s->soff + s->len - 1 : s->soff; // enters the reference at w's start
-		if (s->snid >= 0 && sm->n_iv[s->snid] > 0) {
-			const uint64_t *a = sm->iv[s->snid];
-			int32_t k = mg_skipm_first(a, sm->n_iv[s->snid], pos);
-			in = k < sm->n_iv[s->snid] && (int32_t)(a[k]>>32) <= pos;
-		}
-		att[uf_find(par, x)] |= in? 1 : 3; // x is now the non-reference segment
-	}
-	for (i = 0; i < (int32_t)g->n_seg; ++i)
-		if (g->seg[i].rank != 0 && att[uf_find(par, i)] == 1)
-			sm->mark[i] = 1, ++n_seg2, len2 += g->seg[i].len;
-	free(att); free(par);
-	if (mg_verbose >= 3)
-		fprintf(stderr, "[M::%s::%.3f*%.2f] %d of %d skip intervals on the reference: leaving out %d reference segments (%ld bp) and %d others (%ld bp), and cutting %d\n",
-				__func__, realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), n_used, sk->n, n_seg1, (long)len1, n_seg2, (long)len2, n_cut);
-	return sm;
 }
 
 /*
@@ -765,10 +583,9 @@ static gfa_edseq_t *mg_edseq_init(const gfa_t *g, int n_threads) // what gfa_eds
 	return es;
 }
 
-static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo, const char *func)
+static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, int n_threads, mg_mapopt_t *mo, const char *func)
 {
 	if (gi == 0) return 0;
-	if (io->skip) gi->sm = mg_skipm_init(g, io->skip);
 	gi->es = mg_edseq_init(gi->g, n_threads);
 	gi->n_seg = g->n_seg;
 	if (mg_verbose >= 3)
@@ -781,7 +598,7 @@ static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, const mg_idxopt_t *io, 
 mg_idx_t *mg_index(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo)
 {
 	mg_index_upper(g, n_threads);
-	return mg_index_finish(mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, -1, 0, 0, 0, 0), g, io, n_threads, mo, __func__);
+	return mg_index_finish(mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, -1, 0, 0, 0, 0), g, n_threads, mo, __func__);
 }
 
 /******************
@@ -1162,8 +979,6 @@ mg_idx_t *mg_index_frz(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt
 		gi->es = mg_edseq_init(g, n_threads);
 		fz->gi = gi;
 	}
-	mg_skipm_destroy(gi->sm);
-	gi->sm = io->skip? mg_skipm_init(g, io->skip) : 0;
 	gi->n_seg = g->n_seg;
 	if (mg_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] indexed the graph\n", __func__,

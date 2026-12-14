@@ -765,20 +765,10 @@ static int32_t gg_end_events(void *km, const mg_ggopt_t *opt, const gfa_t *g, in
 // With query pieces (pc non-NULL), seq[] are pieces of the file's contigs, consecutive within a contig, and gcs[] their
 // chains.  Events are found on the pieces, tested for nearness to the ends of the contig rather than of the piece, and
 // put back on their contig before the graph is augmented, so that the new segments are named as without pieces.
-// Does an event end at a base that --ggs-skip leaves out? The base kept next to the end: before voff on v if !right, at voff if right.
-static int gg_skip_end(const mg_skipm_t *sm, const gfa_t *g, uint32_t v, int32_t voff, int right)
-{
-	int32_t len = g->seg[v>>1].len, off = right? voff : voff - 1;
-	if (off < 0) off = 0;
-	if (off >= len) off = len - 1;
-	if (v&1) off = len - 1 - off; // on the segment's forward strand
-	return mg_skipm_hit(sm, g, (uint64_t)(v>>1)<<32 | (uint32_t)off<<1);
-}
-
-void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc, const mg_skipm_t *sm,
+void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc,
 					   int32_t *old2new)
 {
-	int32_t t, i, *soff = 0, *qoff = 0, max_acnt, m_ovlp = 0, *ovlp = 0, n_ins = 0, m_ins, n_inv, n_end = 0, n_sup = 0, n_skip = 0;
+	int32_t t, i, *soff = 0, *qoff = 0, max_acnt, m_ovlp = 0, *ovlp = 0, n_ins = 0, m_ins, n_inv, n_end = 0, n_sup = 0;
 	int32_t l_pseq, m_pseq;
 	mg_intv_t *sintv = 0, *qintv = 0;
 	double a_dens;
@@ -861,10 +851,6 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 				// filtering
 				if (I.coff[1] - I.coff[0] < opt->min_var_len && pd < opt->min_var_len)
 					continue;
-				if (sm && (gg_skip_end(sm, g, I.v[0], I.voff[0], 0) || gg_skip_end(sm, g, I.v[1], I.voff[1], 1))) { // an end inside --ggs-skip
-					++n_skip; // a chain can bridge a skipped interval, and its base alignment then puts the event inside
-					continue;
-				}
 				for (k = I.coff[0]; k < I.coff[1]; ++k) { // test ambiguous bases
 					int c = seq[t].seq[k];
 					if (c == 'n' || c == 'N') break;
@@ -983,9 +969,6 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
 		kfree(km, names);
 		kfree(km, seqs);
 	}
-	if (mg_verbose >= 3 && sm)
-		fprintf(stderr, "[M::%s::%.3f*%.2f] dropped %d events with an end inside --ggs-skip\n", __func__,
-				realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), n_skip);
 	if (mg_verbose >= 3 && (opt->flag & MG_G_ENDS))
 		fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %d events, including %d inversions and %d end events (%d chains suppressed)\n", __func__,
 				realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), n_ins, n_inv, n_end, n_sup);
@@ -1265,7 +1248,7 @@ static void qp_look(void *data, long b, int tid) // kt_for() callback: the minim
 			if (cnt == 0) cr = fr;
 			cnt += n_fr;
 		}
-		if (cnt != 1 || (gi->sm && mg_skipm_hit(gi->sm, g, cr[0]))) continue; // not unique, or left out by --ggs-skip
+		if (cnt != 1) continue;
 		seg = &g->seg[cr[0]>>32];
 		pos = (uint32_t)cr[0]>>1; // the k-mer's last base on the segment
 		strand = (cr[0] ^ m->y) & 1;
