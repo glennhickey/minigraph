@@ -186,7 +186,7 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	maprst_t *prev = 0;   // the last file's results, for the next loader thread to free
 	if (g == 0) return -1;
 	if (n_fn <= 0) return 0;
-	opt.flag |= MG_M_NO_DS; // the ds tag is only used for GAF output
+	opt.flag |= MG_M_NO_DS | MG_M_GGEN; // the ds tag is only used for GAF output
 	ld.fn = fn[0], ld.old = 0;
 	pthread_create(&tid, 0, ggen_load_thread, &ld);
 	for (i = 0; i < n_fn; ++i) {

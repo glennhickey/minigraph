@@ -355,7 +355,9 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    --wfa-n-run NUM\n");
 		fprintf(fp_help, "                 don't base-align an anchor gap whose target has a run of NUM or more N: the whole gap between the\n");
 		fprintf(fp_help, "                 two anchors, any sequence in it that is not N included, is left unaligned (one deletion, one\n");
-		fprintf(fp_help, "                 insertion), apart from the right anchor's k-mer; 0 for off [%d]\n", opt.wfa_n_run);
+		fprintf(fp_help, "                 insertion), apart from the right anchor's k-mer. In graph generation, such a gap is aligned without\n");
+		fprintf(fp_help, "                 its runs of NUM N instead if what is left and the query share at least 10%% of the 13-mers of one\n");
+		fprintf(fp_help, "                 of them, and left unaligned otherwise; 0 for off [%d]\n", opt.wfa_n_run);
 		fprintf(fp_help, "    -j FLOAT     expected sequence divergence [%g]\n", opt.div);
 		fprintf(fp_help, "    -g NUM       stop chain enlongation if there are no minimizers in INT-bp [%d]\n", opt.max_gap);
 		fprintf(fp_help, "    -F NUM       max fragment length (effective with -xsr or in the fragment mode) [%d]\n", opt.max_frag_len);

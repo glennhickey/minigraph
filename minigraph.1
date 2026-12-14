@@ -180,6 +180,30 @@ deletion and an insertion, whenever that is the unique optimum: with any
 penalties where a mismatch costs more than an insertion plus a deletion
 base, that is all but the shortest.
 .TP
+.BI --wfa-n-run \ NUM
+Do not base-align
+.RB ( -c )
+an anchor gap whose target holds a run of
+.I NUM
+or more N (or n) [0, off]. In mapping, the whole gap between the two anchors,
+any sequence in it that is not N included, is left unaligned: one deletion and
+one insertion, then the last bases of the right anchor's k-mer as matches.
+This is for a reference assembly gap with real sequence chained on both sides,
+such as the rDNA gap of GRCh38 chr21, where the exact alignment takes minutes
+and is nearly all insertion and deletion anyway.
+.IP
+In graph generation, a gap left whole would become one event over the whole
+gap on the graph, the sequence beside the N included, and if another chain of
+the same input maps to that sequence the event is dropped and the sequence that
+fills the reference gap is lost. There, such a gap is instead aligned with its
+runs of
+.I NUM
+or more N cut out of the target, each run going back into the CIGAR as a
+deletion at its place, if what is left and the query share at least 10% of the
+13-mers of one of them; otherwise it is left unaligned as in mapping. The
+alignment of what is left is then the one the gap gets without this option,
+apart from ties, so the event lands on the N run.
+.TP
 .BI -j \ FLOAT
 Expected query-graph sequence divergence [0.1]
 .TP

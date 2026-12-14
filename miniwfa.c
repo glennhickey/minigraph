@@ -1162,7 +1162,7 @@ static uint64_t *mg_chain(void *km, int32_t l1, const char *s1, int32_t l2, cons
 	return b;
 }
 
-static double mwf_ksim(void *km, int32_t l1, const char *s1, int32_t l2, const char *s2, int32_t k)
+double mwf_ksim(void *km, int32_t l1, const char *s1, int32_t l2, const char *s2, int32_t k)
 {
 	int32_t i, i0, j, n_a, n1 = 0, n2 = 0, t1 = 0, t2 = 0;
 	double p1, p2;

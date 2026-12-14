@@ -31,6 +31,7 @@
 #define MG_M_CIGAR        0x4000000
 #define MG_M_NO_DS        0x8000000
 #define MG_M_GDP_LAG_FIRST 0x10000000 // --gdp-lag-first: the first bridging search is the lag-pruned one, without --gdp-drop
+#define MG_M_GGEN         0x20000000 // set by graph generation, not an option: --wfa-n-run aligns a gap without its N runs there
 
 #define MG_G_NONE         0
 #define MG_G_GGSIMPLE     1
@@ -93,7 +94,7 @@ typedef struct {
 	int min_cov_mapq, min_cov_blen;
 	int lc_threads; // 0 for auto: # threads for chaining, bridging and (with par_align) base-aligning one query sequence
 	int wfa_x, wfa_o1, wfa_e1, wfa_o2, wfa_e2; // base-alignment (-c) penalties: mismatch and the two affine gap pieces
-	int wfa_n_run; // base alignment (-c): a gap whose target has a run of at least this many N is not aligned but deleted and inserted whole; 0 for off
+	int wfa_n_run; // base alignment (-c): a gap whose target has a run of at least this many N is deleted and inserted whole in mapping, aligned without its runs of that many N in graph generation; 0 for off
 } mg_mapopt_t;
 
 typedef struct {
