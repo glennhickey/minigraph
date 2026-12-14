@@ -30,6 +30,7 @@
 #define MG_M_SKIP_GCHECK  0x2000000
 #define MG_M_CIGAR        0x4000000
 #define MG_M_NO_DS        0x8000000
+#define MG_M_GDP_LAG_FIRST 0x10000000 // --gdp-lag-first: the first bridging search is the lag-pruned one, without --gdp-drop
 #define MG_M_GGEN         0x20000000 // set by graph generation, not an option: --wfa-n-run aligns a gap without its N runs there
 
 #define MG_G_NONE         0
@@ -79,6 +80,7 @@ typedef struct {
 	int min_gc_cnt, min_gc_score;
 	int gdp_max_ed, gdp_drop, par_align, lc_max_trim, lc_max_occ;
 	int64_t gdp_max_iter; // bridging: GWFA gives up on a gap after this many iterations (then shortest-k bridges it); 0 for no cap
+	int64_t gdp_first;    // bridging: if > 0, search without pruning first for at most this many iterations; the pruned search only if it hits that cap
 	float mask_level;
 	int gc_max_del;      // graph chaining: allow a link between chains that touch or overlap on the query up to this length difference; <= bw_long has no effect
 	float gc_del_cap;    // graph chaining: cap the linear gap cost of such a link; negative to disable

@@ -79,6 +79,8 @@ static ko_longopt_t long_options[] = {
 	{ "ggs-cut-seg",  ko_required_argument, 354 },
 	{ "ggs-skip",     ko_required_argument, 355 },
 	{ "gdp-max-iter", ko_required_argument, 356 },
+	{ "gdp-first",    ko_required_argument, 415 },
+	{ "gdp-lag-first", ko_no_argument,      416 },
 	{ "no-kalloc",    ko_no_argument,       401 },
 	{ "dbg-qname",    ko_no_argument,       402 },
 	{ "dbg-lchain",   ko_no_argument,       403 },
@@ -206,6 +208,8 @@ int main(int argc, char *argv[])
 		else if (c == 331) opt.lc_threads = atoi(o.arg);      // --lc-threads
 		else if (c == 332) opt.gdp_drop = atoi(o.arg);        // --gdp-drop
 		else if (c == 356) opt.gdp_max_iter = mm_parse_num(o.arg); // --gdp-max-iter
+		else if (c == 415) opt.gdp_first = mm_parse_num(o.arg); // --gdp-first
+		else if (c == 416) opt.flag |= MG_M_GDP_LAG_FIRST;     // --gdp-lag-first
 		else if (c == 333) opt.par_align = 1;                // --par-align (the default)
 		else if (c == 340) opt.par_align = 0;                 // --no-par-align
 		else if (c == 334) { // --wfa-pen
@@ -336,6 +340,12 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "                 compact bridging wavefronts to those that can reach the target, every INT steps; 0 to only stop when none can [%d]\n", opt.gdp_drop);
 		fprintf(fp_help, "    --gdp-max-iter NUM\n");
 		fprintf(fp_help, "                 give up aligning a gap with GWFA after NUM iterations and bridge it by the shortest path; 0 for no cap [%ld]\n", (long)opt.gdp_max_iter);
+		fprintf(fp_help, "    --gdp-first NUM\n");
+		fprintf(fp_help, "                 search each gap without pruning first, for at most NUM iterations (the best path, or none); only\n");
+		fprintf(fp_help, "                 if that hits the cap, run the pruned search; 0 for off [%ld]\n", (long)opt.gdp_first);
+		fprintf(fp_help, "    --gdp-lag-first\n");
+		fprintf(fp_help, "                 needs --gdp-first and --gdp-drop: make the first search the default (lag-pruned) one, without\n");
+		fprintf(fp_help, "                 --gdp-drop, so that --gdp-drop's search runs only on the gaps where it hits the --gdp-first cap\n");
 		fprintf(fp_help, "    --par-align align the anchor gaps of one query in parallel; same output, more CPU [%s]\n", opt.par_align? "on" : "off");
 		fprintf(fp_help, "    --no-par-align\n");
 		fprintf(fp_help, "                 align the anchor gaps of a query serially; same output, least CPU and memory\n");
