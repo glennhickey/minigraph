@@ -203,7 +203,7 @@ int main(int argc, char *argv[])
 		else if (c == 331) opt.lc_threads = atoi(o.arg);      // --lc-threads
 		else if (c == 332) opt.gdp_drop = atoi(o.arg);        // --gdp-drop
 		else if (c == 356) opt.gdp_max_iter = mm_parse_num(o.arg); // --gdp-max-iter
-		else if (c == 333) opt.par_align = 1;                 // --par-align (the default)
+		else if (c == 333) opt.par_align = 1;                // --par-align (the default)
 		else if (c == 340) opt.par_align = 0;                 // --no-par-align
 		else if (c == 334) { // --wfa-pen
 			int n = sscanf(o.arg, "%d,%d,%d,%d,%d", &opt.wfa_x, &opt.wfa_o1, &opt.wfa_e1, &opt.wfa_o2, &opt.wfa_e2);
@@ -320,7 +320,7 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "                 compact bridging wavefronts to those that can reach the target, every INT steps; 0 to only stop when none can [%d]\n", opt.gdp_drop);
 		fprintf(fp_help, "    --gdp-max-iter NUM\n");
 		fprintf(fp_help, "                 give up aligning a gap with GWFA after NUM iterations and bridge it by the shortest path; 0 for no cap [%ld]\n", (long)opt.gdp_max_iter);
-		fprintf(fp_help, "    --par-align  align the anchor gaps of one query in parallel; same output, more CPU [%s]\n", opt.par_align? "on" : "off");
+		fprintf(fp_help, "    --par-align align the anchor gaps of one query in parallel; same output, more CPU [%s]\n", opt.par_align? "on" : "off");
 		fprintf(fp_help, "    --no-par-align\n");
 		fprintf(fp_help, "                 align the anchor gaps of a query serially; same output, least CPU and memory\n");
 		fprintf(fp_help, "    --wfa-pen X,O1,E1[,O2,E2]\n");

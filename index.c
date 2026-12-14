@@ -598,7 +598,7 @@ static mg_idx_t *mg_index_finish(mg_idx_t *gi, gfa_t *g, int n_threads, mg_mapop
 mg_idx_t *mg_index(gfa_t *g, const mg_idxopt_t *io, int n_threads, mg_mapopt_t *mo)
 {
 	mg_index_upper(g, n_threads);
-	return mg_index_finish(mg_index_core(g, io->k, io->w, io->bucket_bits, n_threads), g, n_threads, mo, __func__);
+	return mg_index_finish(mg_index_core_sel(g, io->k, io->w, io->bucket_bits, n_threads, -1, 0, 0, 0, 0), g, n_threads, mo, __func__);
 }
 
 /******************
