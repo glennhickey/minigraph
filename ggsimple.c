@@ -557,7 +557,7 @@ static void gg_end_query(void *km, const mg_ggopt_t *opt, const gfa_t *g, int32_
 						 int32_t n_vk, const uint64_t *vk, int dbg, gg_endbuf_t *b, int32_t n_seq, mg_gchains_t *const* gcs, const mg_qpiece_t *pc)
 {
 	const char *s = seq1->seq;
-	int32_t i, k, side, l_seq = seq1->l_seq, qoff = pc? pc[t].off : 0;
+	int32_t i, k, side, l_seq = seq1->l_seq, qoff = pc? pc[t].off : 0, taken[2] = { 0, 0 }; // taken[side]: that end of the query has its event
 	for (i = 0; i < gt->n_gc; ++i) {
 		mg_gchain_t *gc = &gt->gc[i];
 		if (gc->id != gc->parent || gc->flt) continue;
@@ -585,6 +585,7 @@ static void gg_end_query(void *km, const mg_ggopt_t *opt, const gfa_t *g, int32_
 #define GG_END_SKIP(why) { if (dbg) fprintf(stderr, "IX\t%s:[%d,%d) side:%d %s\n", seq1->name, qoff + I.coff[0], qoff + I.coff[1], side, (why)); continue; }
 			ovh = I.coff[1] - I.coff[0];
 			if (ovh < opt->min_var_len) continue;
+			if (taken[side]) GG_END_SKIP("end-taken"); // an earlier, so higher-scoring, chain has added this end of the query
 			if (ovh < opt->ggs_tip_min || ovh > opt->ggs_tip_max) GG_END_SKIP("length");
 			if (opt->ggs_tip_telo > 0) { // the query end must be a telomere
 				int32_t win = opt->ggs_tip_telo < l_seq? opt->ggs_tip_telo : l_seq;
@@ -676,6 +677,7 @@ static void gg_end_query(void *km, const mg_ggopt_t *opt, const gfa_t *g, int32_
 			e->ins = I, e->at = at, e->key = key, e->ovh = ovh, e->telo = telo, e->d = d;
 			e->sec_off = b->n_sec, e->n_sec = n_sec;
 			b->n_sec += n_sec;
+			taken[side] = 1;
 		}
 	}
 }
@@ -688,8 +690,11 @@ static void gg_end_query(void *km, const mg_ggopt_t *opt, const gfa_t *g, int32_
 // chromosome's end, would have been a secondary had the overhang been aligned; it is suppressed (flt).  The event is
 // vetoed by a confident chain that lies on the stretch walked to the tip (the overhang is then the reference's own end,
 // with something inserted inside it), by a higher-scoring or confident chain that crosses into the overhang, and by a
-// second confident chain covering the attachment.  The chains of other queries are tested last, once every query's
-// events have suppressed theirs; the events are then found again without those they vetoed, until none is vetoed.
+// second confident chain covering the attachment.  Each end of a query is added once, for its highest-scoring chain that
+// passes: two chains can start at the same place on the query, near two different tips, and adding the same bases for
+// both would give two segments the same stable coordinates, which is not a valid rGFA.  The chains of other queries are
+// tested last, once every query's events have suppressed theirs; the events are then found again without those they
+// vetoed, until none is vetoed.
 // Returns the number of events added.
 static int32_t gg_end_events(void *km, const mg_ggopt_t *opt, const gfa_t *g, int32_t n_seq, const mg_bseq1_t *seq,
 							 mg_gchains_t *const* gcs, const mg_qpiece_t *pc, gfa_ins_t **ins, int32_t *n_ins, int32_t *m_ins, int32_t *n_sup)
