@@ -4,6 +4,7 @@
 #include "kalloc.h"
 #include "kthread.h"
 #include "miniwfa.h"
+#include "sys.h"
 
 /******************
  * Generate cigar *
@@ -92,6 +93,130 @@ static int32_t cigar_tseq(void *km, const gfa_t *g, const gfa_edseq_t *es, const
 	return l_seq;
 }
 
+// the longest run of N (either case) in seq[0..len); for --wfa-n-run
+static int32_t cigar_n_run(int32_t len, const char *seq)
+{
+	int32_t i, r = 0, max = 0;
+	for (i = 0; i < len; ++i) {
+		if (seq[i] == 'N' || seq[i] == 'n') {
+			if (++r > max) max = r;
+		} else r = 0;
+	}
+	return max;
+}
+
+/*
+ * --wfa-n-run: the CIGAR of a gap that is left unaligned, l_seq target and qlen query bases, into c[0..2]; returns the
+ * number of ops. The gap ends with the right anchor's k-mer (span sp), whose bases match exactly and lie on one
+ * segment, so the gap's last m = min(sp,qlen) bases on both sides are equal: they are kept as =, after which the chain's
+ * CIGAR still ends in = as an aligned one does. The k-mer holds no N and the guard needs one in the target, so
+ * l_seq > sp >= m and the deletion is never empty.
+ */
+static int32_t cigar_guard_ops(int32_t l_seq, int32_t qlen, int32_t sp, uint32_t *c)
+{
+	int32_t n = 0, m = sp < qlen? sp : qlen;
+	c[n++] = (uint32_t)(l_seq - m)<<4 | 2;
+	if (qlen > m) c[n++] = (uint32_t)(qlen - m)<<4 | 1;
+	c[n++] = (uint32_t)m<<4 | 7;
+	return n;
+}
+
+/*
+ * --wfa-n-run in graph generation. A gap left unaligned gives ggsimple one event over the whole gap on the graph, the
+ * sequence in it that is not N included. Where another chain of the batch maps to that sequence (such as a satellite
+ * beside the reference gap), the event fails ggsimple's test that no other mapping overlaps it, and the haplotype
+ * sequence that fills the reference gap is lost. So in graph generation the gap is aligned without its runs:
+ * cigar_cut_runs() cuts them out of the target and cigar_put_runs() puts each back into the CIGAR as a deletion at its
+ * place. The exact alignment does not align a long run of N either (two mismatches cost more than a deletion and an
+ * insertion), so but for ties this is the alignment the gap gets without the guard, and the event lands on the run as
+ * it does there. cigar_guard() decides which gaps are aligned so.
+ *
+ * cigar_cut_runs() cuts the runs of at least min_run N (either case) out of seq[0..l_seq) in place; run k was at
+ * cut[2k] in what is left and is cut[2k+1] long. Returns the length of what is left.
+ */
+static int32_t cigar_cut_runs(int32_t l_seq, char *seq, int32_t min_run, int32_t *n_cut, int32_t *cut)
+{
+	int32_t i, j, l = 0, n = 0;
+	for (i = 0; i < l_seq; i = j) {
+		if (seq[i] != 'N' && seq[i] != 'n') {
+			seq[l++] = seq[i], j = i + 1;
+			continue;
+		}
+		for (j = i; j < l_seq && (seq[j] == 'N' || seq[j] == 'n'); ++j) {}
+		if (j - i >= min_run) {
+			cut[n<<1] = l, cut[n<<1|1] = j - i, ++n;
+		} else {
+			memmove(&seq[l], &seq[i], j - i);
+			l += j - i;
+		}
+	}
+	*n_cut = n;
+	return l;
+}
+
+static inline int32_t cigar_push(uint32_t *c, int32_t n, int32_t op, int32_t len)
+{
+	if (n > 0 && (int32_t)(c[n-1]&0xf) == op) c[n-1] += (uint32_t)len<<4;
+	else c[n++] = (uint32_t)len<<4 | op;
+	return n;
+}
+
+// put the runs cut out by cigar_cut_runs() back into c[0..n), the CIGAR of what was left, as deletions at their
+// places, into out[], which has room for n + 2*n_cut ops; returns the number of ops. A run between two target bases
+// that the alignment leaves an insertion between goes after the insertion. The right anchor's k-mer, which holds no N,
+// ends the target, so every run is followed by a target base and the CIGAR still ends as the alignment's does.
+static int32_t cigar_put_runs(int32_t n, const uint32_t *c, int32_t n_cut, const int32_t *cut, uint32_t *out)
+{
+	int32_t i, k = 0, x = 0, m = 0;
+	for (i = 0; i < n; ++i) {
+		int32_t op = c[i]&0xf, len = c[i]>>4;
+		if (op != 1) { // =, X or D: consumes the target
+			while (k < n_cut && cut[k<<1] < x + len) {
+				int32_t l = cut[k<<1] - x;
+				if (l > 0) m = cigar_push(out, m, op, l), x += l, len -= l;
+				m = cigar_push(out, m, 2, cut[k<<1|1]);
+				++k;
+			}
+			x += len;
+		}
+		if (len > 0) m = cigar_push(out, m, op, len);
+	}
+	assert(k == n_cut);
+	return m;
+}
+
+#define MG_N_RUN_MIN_KSIM 0.1 // --wfa-n-run in graph generation: align a gap without its runs if what is left is at least this similar to the query
+
+/*
+ * --wfa-n-run: what to do with the gap seq[0..l_seq) against qlen query bases qs, for the serial code and Phase B alike.
+ * Returns 0 to align it as usual (no run of wfa_n_run N); 1 to leave it unaligned, with the ops of cigar_guard_ops(); 2,
+ * in graph generation only, to align it without its runs: seq[0..*l_aln) is then what is left of it, and the runs are
+ * in (*cut)[0..2*n_cut), allocated from km, for cigar_put_runs(). A gap is aligned so only if the k-mer similarity *ks
+ * of what is left to the query (mwf_ksim(), with which mwf_wfa_chain() skips long gaps) is at least MG_N_RUN_MIN_KSIM.
+ * What is left of a reference gap that the haplotype fills is the gap's flanks, which the query holds (0.44 to 1.0 on
+ * GRCh38 chr13 and chrY), and it aligns in about a second. Where the alignment takes minutes, at the GRCh38
+ * acrocentric short-arm gaps (some 75 kb that is not N against 120 kb of query), the similarity is 0.02 to 0.04, and the
+ * alignment is nearly all deletion and insertion anyway, so the gap is left unaligned. *ks is -1 in mapping, where a
+ * gap with a run is never aligned.
+ */
+static int cigar_guard(void *km, const mg_mapopt_t *mo, int32_t l_seq, char *seq, int32_t qlen, const char *qs,
+					   int32_t *n_run, int32_t *l_aln, int32_t *n_cut, int32_t **cut, double *ks)
+{
+	mwf_opt_t opt;
+	*l_aln = l_seq, *n_cut = 0, *cut = 0, *ks = -1.0;
+	*n_run = mo->wfa_n_run > 0 && l_seq >= mo->wfa_n_run? cigar_n_run(l_seq, seq) : 0;
+	if (mo->wfa_n_run <= 0 || *n_run < mo->wfa_n_run) return 0;
+	if (!(mo->flag & MG_M_GGEN)) return 1;
+	KMALLOC(km, *cut, l_seq / mo->wfa_n_run * 2);
+	*l_aln = cigar_cut_runs(l_seq, seq, mo->wfa_n_run, n_cut, *cut);
+	mwf_opt_init(&opt); // its k-mer size
+	*ks = mwf_ksim(km, *l_aln, seq, qlen, qs, opt.kmer);
+	if (*ks >= MG_N_RUN_MIN_KSIM) return 2;
+	kfree(km, *cut);
+	*cut = 0, *n_cut = 0;
+	return 1;
+}
+
 // save the CIGAR to gc and derive its statistics, exactly as the serial code does
 static void cigar_save(mg_gchains_t *gt, mg_gchain_t *gc, int32_t off_a0, const mg64_v *cigar)
 {
@@ -126,19 +251,29 @@ static void cigar_save(mg_gchains_t *gt, mg_gchain_t *gc, int32_t off_a0, const 
  * So split the loop in three. Phase A (serial) walks the anchors exactly as
  * the core loop does and lists only the gaps that reach the alignment branch,
  * recording the two llchains and the two lengths. Phase B aligns them with
- * kt_for(), each thread rebuilding its own target sequence in a private buffer
- * and aligning in a private malloc-backed arena, and keeps a copy of the
- * CIGAR. Phase C is the original loop, except that the alignment branch
+ * kt_for(), the biggest first, each thread rebuilding its own target sequence
+ * in a private buffer and aligning in a private malloc-backed arena, and keeps
+ * a copy of the CIGAR. A gap that --wfa-n-run leaves unaligned (only the
+ * worker has the target sequence to tell) gets the fixed ops of
+ * cigar_guard_ops() instead, as in the serial code. Phase C is the original loop, except that the alignment branch
  * replays the recorded CIGAR through the same append_cigar() call instead of
  * aligning, and the target sequence is only measured, not built. The pieces
  * are appended in the same order by the same code, so the stored CIGAR is
  * byte-identical whatever the thread count. With n_threads <= 1 there is no
  * Phase A or B and the core loop is the original code.
+ *
+ * A single gap can be most of the work: a 100-300 kb gap across segmental
+ * duplications takes minutes, while the rest of the query takes seconds. Phase
+ * B therefore also lets miniwfa split the wide wavefronts of such an alignment
+ * across the threads that have run out of gaps (with the same result); see
+ * cigar_threads_now(). For a short gap the band never gets wide enough and no
+ * extra thread starts.
  *****************************************************************************/
 
 #define MG_CIGAR_PAR_MIN_TASK 16 // don't start threads for fewer alignments than this
+#define MG_CIGAR_MAX_TEAM     8  // threads at most for the wavefronts of one alignment; more spin between steps for little gain
 
-typedef struct { // one anchor gap gt->a[off_a0+j0] -> gt->a[off_a0+j] that needs an alignment
+typedef struct { // one anchor gap gt->a[off_a0+j0] -> gt->a[off_a0+j] that reaches the alignment branch (aligned unless --wfa-n-run leaves it)
 	int32_t gc_i;         // the gchain this gap belongs to; the tasks are in gchain and anchor order
 	int32_t off_a0;       // gt->lc[gc->off].off
 	int32_t j0, j;        // anchor indices within the gchain
@@ -162,8 +297,33 @@ typedef struct {
 	const mg_mapopt_t *mo;
 	const char *qseq, *qname;
 	cigar_task_t *task;
+	const uint64_t *ord; // (l_seq+qlen)<<32 | task, in ascending order: the biggest gaps are aligned first
+	int32_t n_task;
+	int nt_gap;          // threads for the gaps inside one alignment (mwf_wfa_auto_par()); only under kt_for_pool()
 	cigar_worker_t *w;   // one per thread
+	int32_t n_threads;   // threads Phase B may use; miniwfa may split one wide alignment across the idle ones
+	int32_t nt;          // kt_for() threads
+	int32_t n_started, n_done; // tasks; the __atomic builtins
 } cigar_par_t;
+
+/*
+ * How many threads a wide alignment may use now: its own, plus its share of the idle ones. While tasks are still
+ * queued every kt_for() thread is busy or about to be; after that, the threads that have run out of tasks are idle and
+ * are shared among the alignments still running. When Phase B runs on the calling thread alone, the rest are all idle.
+ * Under kt_for_pool() (ggen_map()) n_threads is the whole pool, which the other sequences are mapped on too, so the
+ * idle threads are those the pool has waiting for work.
+ */
+static int32_t cigar_threads_now(void *data)
+{
+	cigar_par_t *cp = (cigar_par_t*)data;
+	int32_t started, running, idle, pool = kt_for_in_pool();
+	if (cp->nt <= 1) return pool? 1 + kt_pool_n_idle() : cp->n_threads;
+	started = __atomic_load_n(&cp->n_started, __ATOMIC_RELAXED);
+	if (started < cp->n_task) return 1;
+	running = started - __atomic_load_n(&cp->n_done, __ATOMIC_RELAXED);
+	idle = pool? kt_pool_n_idle() : cp->n_threads - running;
+	return running < 1 || idle <= 0? 1 : 1 + idle / running;
+}
 
 static void cigar_wfa_opt(const mg_mapopt_t *mo, mwf_opt_t *opt)
 {
@@ -176,12 +336,13 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 {
 	cigar_par_t *cp = (cigar_par_t*)data;
 	cigar_worker_t *w = &cp->w[tid];
-	cigar_task_t *t = &cp->task[k];
+	cigar_task_t *t = &cp->task[(uint32_t)cp->ord[cp->n_task - 1 - k]];
 	const mg128_t *q = &cp->gt->a[t->off_a0 + t->j0];
 	const char *qs = &cp->qseq[(int32_t)q->y + 1];
 	mwf_opt_t opt;
 	mwf_rst_t rst;
-	int32_t l_seq;
+	int32_t l_seq, l_aln, n_run, n_cut, *cut, guard;
+	double ks;
 	// NB: km_init2(0,...) is malloc-backed, so the caller's arena - which is not thread-safe - is untouched.
 	// The core size is the 1MB of lchain.c rather than the 8MB default of km_init(): there are two of these
 	// arenas per worker and they are re-created for every query, so the default floor would reserve
@@ -191,16 +352,38 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 	l_seq = cigar_tseq(0, cp->g, cp->es, cp->gt, t->l0, t->l, (int32_t)q->x, (int32_t)cp->gt->a[t->off_a0 + t->j].x, &w->seq, &w->m_seq);
 	assert(l_seq == t->l_seq);
 	cigar_wfa_opt(cp->mo, &opt);
-	mwf_wfa_auto(w->km_wfa, &opt, l_seq, w->seq, t->qlen, qs, &rst);
-	t->n_cigar = rst.n_cigar;
-	if (rst.n_cigar > 0) { // keep the CIGAR for Phase C
+	if ((guard = cigar_guard(w->km_wfa, cp->mo, l_seq, w->seq, t->qlen, qs, &n_run, &l_aln, &n_cut, &cut, &ks)) == 1) { // --wfa-n-run: what the serial code appends
+		KMALLOC(w->km_out, t->cigar, 3);
+		t->n_cigar = cigar_guard_ops(l_seq, t->qlen, cp->gt->a[t->off_a0 + t->j].y>>32&0xff, t->cigar);
+		__atomic_fetch_add(&cp->n_started, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&cp->n_done, 1, __ATOMIC_RELAXED);
+		if ((mg_dbg_flag&MG_DBG_MINIWFA) && ks < 0.0)
+			fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, n_run);
+		else if (mg_dbg_flag&MG_DBG_MINIWFA) // in graph generation: and what is left, its similarity to the query and -1 for no alignment
+			fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.4f\t-1\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, n_run, l_aln, ks);
+		return;
+	}
+	opt.n_threads = cp->n_threads < MG_CIGAR_MAX_TEAM? cp->n_threads : MG_CIGAR_MAX_TEAM;
+	opt.n_threads_now = cigar_threads_now, opt.n_threads_data = cp;
+	double rt = (mg_dbg_flag&MG_DBG_MINIWFA)? realtime() : 0.0;
+	__atomic_fetch_add(&cp->n_started, 1, __ATOMIC_RELAXED);
+	mwf_wfa_auto_par(w->km_wfa, &opt, l_aln, w->seq, t->qlen, qs, &rst, cp->nt_gap);
+	__atomic_fetch_add(&cp->n_done, 1, __ATOMIC_RELAXED);
+	if (mg_dbg_flag&MG_DBG_MINIWFA) rt = realtime() - rt;
+	if (guard == 2) { // the runs back in, as the serial code does
+		KMALLOC(w->km_out, t->cigar, rst.n_cigar + 2 * n_cut);
+		t->n_cigar = cigar_put_runs(rst.n_cigar, rst.cigar, n_cut, cut, t->cigar);
+		kfree(w->km_wfa, cut);
+		if (mg_dbg_flag&MG_DBG_MINIWFA) // and what was aligned, its similarity to the query, the score and the wall time
+			fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.4f\t%d\t%.3f\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, n_run, l_aln, ks, rst.s, rt);
+	} else if ((t->n_cigar = rst.n_cigar) > 0) { // keep the CIGAR for Phase C
 		KMALLOC(w->km_out, t->cigar, rst.n_cigar);
 		memcpy(t->cigar, rst.cigar, rst.n_cigar * 4);
 	}
 	kfree(w->km_wfa, rst.cigar);
-	if ((mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000)
-		fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, rst.s);
-	if ((mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000) {
+	if (guard == 0 && (mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000)
+		fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\t%.3f\n", cp->qname, t->gc_i, (int32_t)q->y + 1, t->qlen, l_seq, rst.s, rt); // and the wall time
+	if (guard == 0 && (mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && t->qlen > 5000 && rst.s >= 10000) {
 		char *str;
 		int32_t n;
 		str = Kmalloc(w->km_wfa, char, t->qlen + l_seq + strlen(cp->qname) + 100);
@@ -208,7 +391,7 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 		fwrite(str, 1, n, stderr);
 		kfree(w->km_wfa, str);
 	}
-	if (rst.s >= 10000 && l_seq > 5000 && t->qlen > 5000) { // the memory hygiene heuristic of the serial code, per worker
+	if (rst.s >= 10000 && l_aln > 5000 && t->qlen > 5000) { // the memory hygiene heuristic of the serial code, per worker
 		km_destroy(w->km_wfa);
 		w->km_wfa = km_init2(0, 0x10000);
 	}
@@ -223,6 +406,7 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 	void *km2 = 0;
 	cigar_task_t *task = 0;
 	cigar_worker_t *w = 0;
+	uint64_t *ord = 0;
 	mg64_v cigar = {0,0,0};
 
 	par = (n_threads > 1);
@@ -260,6 +444,13 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 			KCALLOC(km, w, nt);
 			memset(&cp, 0, sizeof(cp));
 			cp.g = g, cp.es = es, cp.gt = gt, cp.mo = mo, cp.qseq = qseq, cp.qname = qname, cp.task = task, cp.w = w;
+			KMALLOC(km, ord, n_task);
+			for (i = 0; i < n_task; ++i)
+				ord[i] = (uint64_t)(task[i].l_seq + task[i].qlen) << 32 | i;
+			radix_sort_gfa64(ord, ord + n_task);
+			cp.ord = ord, cp.n_task = n_task;
+			cp.nt_gap = kt_for_in_pool()? n_threads : 1; // elsewhere, a kt_for() inside a kt_for() would start new threads
+			cp.n_threads = n_threads, cp.nt = nt;
 			if (nt > 1) kt_for(nt, cigar_worker, &cp, n_task);
 			else for (i = 0; i < n_task; ++i) cigar_worker(&cp, i, 0);
 		}
@@ -284,7 +475,8 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 			l_seq = par? cigar_tlen(g, es, gt, l0, l, (int32_t)q->x, (int32_t)p->x)
 					   : cigar_tseq(km, g, es, gt, l0, l, (int32_t)q->x, (int32_t)p->x, &seq, &m_seq);
 			{
-				int32_t qlen = (int32_t)p->y - (int32_t)q->y;
+				int32_t qlen = (int32_t)p->y - (int32_t)q->y, n_run, l_aln, n_cut, *cut, guard = 0;
+				double ks;
 				const char *qs = &qseq[(int32_t)q->y + 1];
 				assert(l_seq > 0 || qlen > 0);
 				if (l_seq == 0) append_cigar1(km, &cigar, 1, qlen);
@@ -294,20 +486,37 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 					const cigar_task_t *t = &task[ti++];
 					assert(ti <= n_task && t->gc_i == i && t->j0 == j0 && t->j == j);
 					append_cigar(km, &cigar, t->n_cigar, t->cigar);
+				} else if ((guard = cigar_guard(km, mo, l_seq, seq, qlen, qs, &n_run, &l_aln, &n_cut, &cut, &ks)) == 1) { // --wfa-n-run: leave the gap unaligned
+					uint32_t c[3];
+					append_cigar(km, &cigar, cigar_guard_ops(l_seq, qlen, p->y>>32&0xff, c), c); // as Phase C replays it
+					if ((mg_dbg_flag&MG_DBG_MINIWFA) && ks < 0.0)
+						fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\n", qname, i, (int32_t)q->y + 1, qlen, l_seq, n_run);
+					else if (mg_dbg_flag&MG_DBG_MINIWFA) // in graph generation: and what is left, its similarity to the query and -1 for no alignment
+						fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.4f\t-1\n", qname, i, (int32_t)q->y + 1, qlen, l_seq, n_run, l_aln, ks);
 				} else {
 					mwf_opt_t opt;
 					mwf_rst_t rst;
 					cigar_wfa_opt(mo, &opt);
-					mwf_wfa_auto(km2, &opt, l_seq, seq, qlen, qs, &rst);
-					append_cigar(km, &cigar, rst.n_cigar, rst.cigar);
+					mwf_wfa_auto(km2, &opt, l_aln, seq, qlen, qs, &rst);
+					if (guard == 2) { // the runs back in, as Phase C replays it
+						uint32_t *c;
+						int32_t n;
+						KMALLOC(km, c, rst.n_cigar + 2 * n_cut);
+						n = cigar_put_runs(rst.n_cigar, rst.cigar, n_cut, cut, c);
+						append_cigar(km, &cigar, n, c);
+						kfree(km, c);
+						kfree(km, cut);
+						if (mg_dbg_flag&MG_DBG_MINIWFA)
+							fprintf(stderr, "WG\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.4f\t%d\n", qname, i, (int32_t)q->y + 1, qlen, l_seq, n_run, l_aln, ks, rst.s);
+					} else append_cigar(km, &cigar, rst.n_cigar, rst.cigar);
 					kfree(km2, rst.cigar);
-					if ((mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000)
+					if (guard == 0 && (mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000)
 						fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\n", qname, i, (int32_t)q->y + 1, (int32_t)p->y - (int32_t)q->y, l_seq, rst.s);
-					if (rst.s >= 10000 && l_seq > 5000 && qlen > 5000) {
+					if (rst.s >= 10000 && l_aln > 5000 && qlen > 5000) {
 						km_destroy(km2);
 						km2 = km_init2(km, 0);
 					}
-					if ((mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000) {
+					if (guard == 0 && (mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000) {
 						char *str;
 						str = Kmalloc(km, char, qlen + l_seq + strlen(qname) + 100);
 						k = sprintf(str, "WL\t%s\t%d\t%d\t%d\nWT\t%.*s\nWQ\t%.*s\n", qname, i, (int32_t)q->y + 1, rst.s, l_seq, seq, qlen, qs);
@@ -330,6 +539,7 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 	}
 	kfree(km, w);
 	kfree(km, task);
+	kfree(km, ord);
 	kfree(km, seq);
 	kfree(km, cigar.a);
 }

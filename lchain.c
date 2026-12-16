@@ -7,6 +7,9 @@
 #include "krmq.h"
 #include "kthread.h"
 #include "kavl.h"
+#include "sys.h"
+
+__thread mg_lc_stat_t mg_lc_stat;
 
 static int64_t mg_chain_bk_end(int32_t max_drop, const mg128_t *z, const int32_t *f, const int64_t *p, int32_t *t, int64_t k)
 {
@@ -283,7 +286,20 @@ static inline int32_t comput_sc_simple(const mg128_t *ai, const mg128_t *aj, flo
  * run), and a[] is not modified.  Therefore the runs can be processed in any
  * order, on any thread, and the resulting f/p/v/t are bit-identical to the
  * serial loop.  mg_chain_backtrack() then runs globally as before.
+ *
+ * A group is cut further where an anchor is more than max_dist past the one
+ * before it on the target (a[i].x > a[i-1].x + max_dist).  At such an i the
+ * same holds for every j < i, so the first eviction loop empties the tree, and
+ * the second one the inner tree (max_dist_inner < max_dist), before any query:
+ * the state is again (root = 0, root_inner = 0, st = st_inner = i0 = i).  So
+ * the pieces of a group are runs too.  A range of consecutive runs is one call
+ * of lc_rmq_fill(), the original loop over that range; the tasks are such
+ * ranges, so that a long run is a task of its own and short ones go together.
  *****************************************************************************/
+
+#ifndef LC_TASK_MIN
+#define LC_TASK_MIN 4096 // the fewest anchors in a task of short runs
+#endif
 
 typedef struct { // per-thread scratch; padded to a cache line, as threads write to adjacent entries
 	void *km;      // private arena backing the two node pools
@@ -302,12 +318,12 @@ typedef struct {
 	int64_t *p;
 	int32_t max_dist, max_dist_inner, bw, max_chn_skip, cap_rmq_size;
 	float chn_pen_gap, chn_pen_skip;
-	const int64_t *bnd;  // group g spans anchors [bnd[g], bnd[g+1])
-	const uint64_t *ord; // group ids as size<<32|id, largest group first
+	const int64_t *bnd;  // task g spans anchors [bnd[g], bnd[g+1])
+	const uint64_t *ord; // task ids as size<<32|id, largest task first
 	lc_buf_t *buf;
 } lc_par_t;
 
-// fill f[]/p[]/v[] for anchors [st_g, en_g); the range must start at a group boundary and end at one
+// fill f[]/p[]/v[] for anchors [st_g, en_g); the range must start at a run boundary and end at one
 static void lc_rmq_fill(const lc_par_t *ap, int64_t st_g, int64_t en_g, lc_buf_t *w, int flush)
 {
 	const mg128_t *a = ap->a;
@@ -431,7 +447,7 @@ static void lc_rmq_fill(const lc_par_t *ap, int64_t st_g, int64_t en_g, lc_buf_t
 	}
 }
 
-static void lc_worker(void *data, long k, int tid) // kt_for() callback: one group per call
+static void lc_worker(void *data, long k, int tid) // kt_for() callback: one task (a range of runs) per call
 {
 	lc_par_t *ap = (lc_par_t*)data;
 	lc_buf_t *w = &ap->buf[tid];
@@ -452,19 +468,168 @@ static void lc_buf_reduce(lc_buf_t *dst, const lc_buf_t *src)
 	if (dst->mp_max < src->mp_max) dst->mp_max = src->mp_max;
 }
 
+/*
+ * mg_chain_backtrack() with threads for mg_lchain_rmq(), giving the same u[] and v[]. A chain lies in one run (p[]
+ * never leaves it), and mg_chain_bk_end() and the walk after it read and write t[] only at anchors of that run; so
+ * the anchors of a task (a range of runs) can be backtracked by themselves, in the order z[] of the serial code has
+ * them in, and the chains of all tasks are then put in the order of z[] of the anchors they start from, which is the
+ * order the serial code finds them in. z[] is built and sorted as there, with radix_sort_128x_par().
+ */
+typedef struct {
+	int64_t n_u, m_u, n_v;
+	uint64_t *u; // sc<<32 | cnt, as in mg_chain_backtrack()
+	int64_t *zk; // the index in z[] of the anchor the chain starts from
+	int64_t *vo; // where its anchors are in the task's part of vt[]
+} bt_out_t;
+
+typedef struct {
+	const int32_t *f;
+	const int64_t *p;
+	int32_t *t, *vt;        // vt[]: the anchors of the chains of task j, from vt[tb[j]] on
+	const mg128_t *z;
+	mg128_t *zz;            // z[] by task, in the order of z[] within each
+	int64_t *zzk;           // the index in z[] of zz[]
+	const int64_t *tb;      // task j: anchors [tb[j],tb[j+1])
+	int64_t *zb;            // task j: zz[zb[j]..zb[j+1])
+	int64_t n_z, n_task, n_chunk, *cnt; // cnt[c*n_task+j]: the entries of z[] chunk c that are task j's; then where they go in zz[]
+	const uint64_t *ord;    // tasks, the biggest first
+	int32_t min_cnt, min_sc, max_drop;
+	bt_out_t *out;
+} bt_par_t;
+
+static inline int64_t bt_task(const int64_t *tb, int64_t n_task, int64_t i) // the task of anchor i
+{
+	int64_t lo = 0, hi = n_task; // tb[lo] <= i < tb[hi]
+	while (hi - lo > 1) {
+		int64_t mid = (lo + hi) >> 1;
+		if (tb[mid] <= i) lo = mid;
+		else hi = mid;
+	}
+	return lo;
+}
+
+static void bt_count_worker(void *data, long c, int tid)
+{
+	bt_par_t *b = (bt_par_t*)data;
+	int64_t k, st = b->n_z * c / b->n_chunk, en = b->n_z * (c + 1) / b->n_chunk, *cnt = &b->cnt[c * b->n_task];
+	for (k = st; k < en; ++k) ++cnt[bt_task(b->tb, b->n_task, b->z[k].y)];
+}
+
+static void bt_scatter_worker(void *data, long c, int tid)
+{
+	bt_par_t *b = (bt_par_t*)data;
+	int64_t k, st = b->n_z * c / b->n_chunk, en = b->n_z * (c + 1) / b->n_chunk, *cnt = &b->cnt[c * b->n_task];
+	for (k = st; k < en; ++k) {
+		int64_t l = cnt[bt_task(b->tb, b->n_task, b->z[k].y)]++;
+		b->zz[l] = b->z[k], b->zzk[l] = k;
+	}
+}
+
+static void bt_worker(void *data, long kk, int tid) // the loop of mg_chain_backtrack() that fills u[], for one task
+{
+	bt_par_t *b = (bt_par_t*)data;
+	int64_t j = (uint32_t)b->ord[kk], k, i, n_v = 0;
+	const mg128_t *z = b->zz;
+	int32_t *v = &b->vt[b->tb[j]];
+	bt_out_t *o = &b->out[j];
+	for (k = b->zb[j+1] - 1; k >= b->zb[j]; --k) {
+		if (b->t[z[k].y] == 0) {
+			int64_t n_v0 = n_v, end_i;
+			int32_t sc;
+			end_i = mg_chain_bk_end(b->max_drop, z, b->f, b->p, b->t, k);
+			for (i = z[k].y; i != end_i; i = b->p[i])
+				v[n_v++] = i, b->t[i] = 1;
+			sc = i < 0? z[k].x : (int32_t)z[k].x - b->f[i];
+			if (sc >= b->min_sc && n_v > n_v0 && n_v - n_v0 >= b->min_cnt) {
+				if (o->n_u == o->m_u) {
+					o->m_u = o->m_u? o->m_u<<1 : 16;
+					o->u = (uint64_t*)realloc(o->u, o->m_u * 8);
+					o->zk = (int64_t*)realloc(o->zk, o->m_u * 8);
+					o->vo = (int64_t*)realloc(o->vo, o->m_u * 8);
+				}
+				o->u[o->n_u] = (uint64_t)sc << 32 | (n_v - n_v0), o->zk[o->n_u] = b->zzk[k], o->vo[o->n_u++] = n_v0;
+			} else n_v = n_v0;
+		}
+	}
+	o->n_v = n_v;
+}
+
+static uint64_t *lc_backtrack_par(void *km, int64_t n, const int32_t *f, const int64_t *p, int32_t *v, int32_t *t, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
+								  int64_t n_task, const int64_t *tb, const uint64_t *ord, int n_threads, int32_t *n_u_, int32_t *n_v_)
+{
+	bt_par_t b;
+	mg128_t *z, *m;
+	uint64_t *u;
+	int64_t i, j, k, n_z, n_u, n_v;
+	*n_u_ = *n_v_ = 0;
+	for (i = 0, n_z = 0; i < n; ++i)
+		if (f[i] >= min_sc) ++n_z;
+	if (n_z == 0) return 0;
+	KMALLOC(km, z, n_z);
+	for (i = 0, k = 0; i < n; ++i)
+		if (f[i] >= min_sc) z[k].x = f[i], z[k++].y = i;
+	radix_sort_128x_par(z, z + n_z, n_threads); // the order of radix_sort_128x()
+	memset(t, 0, n * 4);
+	memset(&b, 0, sizeof(b));
+	b.f = f, b.p = p, b.t = t, b.z = z, b.tb = tb, b.ord = ord, b.n_z = n_z, b.n_task = n_task;
+	b.min_cnt = min_cnt, b.min_sc = min_sc, b.max_drop = max_drop;
+	b.n_chunk = n_z < (int64_t)n_threads * 4? 1 : n_threads * 4;
+	KCALLOC(km, b.cnt, b.n_chunk * n_task);
+	KMALLOC(km, b.zb, n_task + 1);
+	KMALLOC(km, b.zz, n_z);
+	KMALLOC(km, b.zzk, n_z);
+	KMALLOC(km, b.vt, n);
+	KCALLOC(km, b.out, n_task);
+	kt_for(n_threads, bt_count_worker, &b, b.n_chunk);
+	for (j = 0, k = 0; j < n_task; ++j) { // where the entries of task j from chunk c go
+		int64_t c;
+		b.zb[j] = k;
+		for (c = 0; c < b.n_chunk; ++c) {
+			int64_t x = b.cnt[c * n_task + j];
+			b.cnt[c * n_task + j] = k, k += x;
+		}
+	}
+	b.zb[n_task] = k;
+	kt_for(n_threads, bt_scatter_worker, &b, b.n_chunk);
+	kfree(km, z);
+	kt_for(n_threads, bt_worker, &b, n_task);
+	for (j = 0, n_u = 0; j < n_task; ++j) n_u += b.out[j].n_u;
+	KMALLOC(km, m, n_u);
+	for (j = 0, k = 0; j < n_task; ++j)
+		for (i = 0; i < b.out[j].n_u; ++i)
+			m[k].x = b.out[j].zk[i], m[k++].y = (uint64_t)j << 32 | i;
+	radix_sort_128x(m, m + n_u); // the z[] indices are distinct
+	KMALLOC(km, u, n_u);
+	for (k = n_u - 1, n_v = 0; k >= 0; --k) { // the serial code goes down z[]
+		const bt_out_t *o = &b.out[m[k].y>>32];
+		int64_t l = (uint32_t)m[k].y;
+		int32_t cnt = (int32_t)o->u[l];
+		u[n_u - 1 - k] = o->u[l];
+		memcpy(&v[n_v], &b.vt[tb[m[k].y>>32] + o->vo[l]], cnt * 4);
+		n_v += cnt;
+	}
+	assert(n_v < INT32_MAX);
+	for (j = 0; j < n_task; ++j) {
+		free(b.out[j].u); free(b.out[j].zk); free(b.out[j].vo);
+	}
+	kfree(km, m); kfree(km, b.out); kfree(km, b.vt); kfree(km, b.zzk); kfree(km, b.zz); kfree(km, b.zb); kfree(km, b.cnt);
+	*n_u_ = n_u, *n_v_ = n_v;
+	return u;
+}
+
 /* Input:
  *   a[].x: tid<<33 | rev<<32 | tpos  (sorted)
  *   a[].y: flags<<40 | q_span<<32 | q_pos
- * The DP is independent within each maximal run of equal a[].x>>32; with
- * n_threads > 1 the runs are chained in parallel (largest first).  The result
- * does not depend on n_threads.
+ * The DP is independent within each run (see above); with n_threads > 1 the
+ * runs are chained in parallel (largest first).  The result does not depend on
+ * n_threads.
  */
 mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_skip, int cap_rmq_size, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
 					   int64_t n, mg128_t *a, int *n_u_, uint64_t **_u, void *km, int n_threads)
 {
 	int32_t *f, *t, *v, n_u, n_v, max_drop = bw;
-	int64_t *p, n_grp = 0;
-	int64_t *bnd = 0;
+	int64_t *p, k, n_grp = 0, n_max = 0, n_task = 0;
+	int64_t *bnd = 0, *tb = 0;
 	uint64_t *u, *ord = 0;
 	lc_par_t ap;
 	lc_buf_t red;
@@ -477,6 +642,7 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 	}
 	if (max_dist < bw) max_dist = bw;
 	if (max_dist_inner <= 0 || max_dist_inner >= max_dist) max_dist_inner = 0;
+	if (mg_dbg_flag & MG_DBG_QNAME) mg_lc_stat.t_fill = realtime();
 	KMALLOC(km, p, n);
 	KMALLOC(km, f, n);
 	KCALLOC(km, t, n);
@@ -490,31 +656,43 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 	ap.chn_pen_gap = chn_pen_gap, ap.chn_pen_skip = chn_pen_skip;
 
 	par = (n_threads > 1); // the caller decides whether the query is worth threading; see mg_lc_threads()
-	if (par || (mg_dbg_flag & MG_DBG_LC_PROF)) { // find the group boundaries in one pass
+	if (par || (mg_dbg_flag & (MG_DBG_LC_PROF|MG_DBG_QNAME))) { // find the run boundaries in one pass
 		int64_t i, m_grp = 0;
 		for (i = 0; i < n; ++i)
-			if (i == 0 || a[i].x>>32 != a[i-1].x>>32) {
+			if (i == 0 || a[i].x>>32 != a[i-1].x>>32 || a[i].x > a[i-1].x + max_dist) {
 				if (n_grp + 1 >= m_grp) KEXPAND(km, bnd, m_grp);
 				bnd[n_grp++] = i;
 			}
 		bnd[n_grp] = n;
+		for (k = 0; k < n_grp; ++k)
+			if (n_max < bnd[k+1] - bnd[k]) n_max = bnd[k+1] - bnd[k];
 	}
 
-	if (par && n_grp > 1) { // chain the groups in parallel
-		int64_t i;
-		int j, nt = n_threads < n_grp? n_threads : (int)n_grp;
-		KMALLOC(km, ord, n_grp);
-		for (i = 0; i < n_grp; ++i)
-			ord[i] = (uint64_t)(bnd[i+1] - bnd[i]) << 32 | (uint64_t)i;
-		radix_sort_gfa64(ord, ord + n_grp);
-		for (i = 0; i < n_grp>>1; ++i) { // largest group first, for load balance
-			uint64_t tmp = ord[i];
-			ord[i] = ord[n_grp - 1 - i], ord[n_grp - 1 - i] = tmp;
+	if (par && n_grp > 1) { // chain the runs in parallel, as tasks of one or more consecutive runs
+		int64_t i, task_min = n / ((int64_t)n_threads * 8);
+		int j, nt;
+		if (task_min < LC_TASK_MIN) task_min = LC_TASK_MIN;
+		KMALLOC(km, tb, n_grp * 2 + 2);
+		tb[0] = 0;
+		for (i = 0; i < n_grp; ++i) { // a run of task_min anchors or more is a task; shorter ones are joined until they are as big
+			int64_t sz = bnd[i+1] - bnd[i];
+			if (sz >= task_min && bnd[i] > tb[n_task]) tb[++n_task] = bnd[i];
+			if (sz >= task_min || bnd[i+1] - tb[n_task] >= task_min) tb[++n_task] = bnd[i+1];
 		}
+		if (tb[n_task] < n) tb[++n_task] = n;
+		KMALLOC(km, ord, n_task);
+		for (i = 0; i < n_task; ++i)
+			ord[i] = (uint64_t)(tb[i+1] - tb[i]) << 32 | (uint64_t)i;
+		radix_sort_gfa64(ord, ord + n_task);
+		for (i = 0; i < n_task>>1; ++i) { // largest task first, for load balance
+			uint64_t tmp = ord[i];
+			ord[i] = ord[n_task - 1 - i], ord[n_task - 1 - i] = tmp;
+		}
+		nt = n_threads < n_task? n_threads : (int)n_task;
 		KCALLOC(km, ap.buf, nt);
-		ap.bnd = bnd, ap.ord = ord;
+		ap.bnd = tb, ap.ord = ord;
 		nt_used = nt;
-		kt_for(nt, lc_worker, &ap, n_grp);
+		kt_for(nt, lc_worker, &ap, n_task);
 		for (j = 0; j < nt; ++j) {
 			if (ap.buf[j].km == 0) continue;
 			ap.buf[j].mp_max = ap.buf[j].mp->max;
@@ -530,6 +708,7 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 		red.mp_max = red.mp->max;
 		km_destroy(red.km);
 	}
+	if (mg_dbg_flag & MG_DBG_QNAME) mg_lc_stat.n_grp = n_grp, mg_lc_stat.n_max = n_max, mg_lc_stat.t_bt = realtime(), mg_lc_stat.t_fill = mg_lc_stat.t_bt - mg_lc_stat.t_fill;
 	if (mg_dbg_flag & MG_DBG_LC_PROF) {
 		int64_t i;
 		uint64_t h = 0x1234567890abcdefULL;
@@ -554,16 +733,19 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 			fprintf(stderr, "\n");
 		}
 	}
-	kfree(km, ord); kfree(km, bnd);
+	kfree(km, bnd);
 
-	u = mg_chain_backtrack(km, n, f, p, v, t, min_cnt, min_sc, max_drop, 0, &n_u, &n_v);
+	if (n_task > 1) u = lc_backtrack_par(km, n, f, p, v, t, min_cnt, min_sc, max_drop, n_task, tb, ord, n_threads, &n_u, &n_v);
+	else u = mg_chain_backtrack(km, n, f, p, v, t, min_cnt, min_sc, max_drop, 0, &n_u, &n_v);
+	kfree(km, ord); kfree(km, tb);
 	*n_u_ = n_u, *_u = u; // NB: note that u[] may not be sorted by score here
 	kfree(km, p); kfree(km, f); kfree(km, t);
 	if (n_u == 0) {
 		kfree(km, a); kfree(km, v);
-		return 0;
-	}
-	return compact_a(km, n_u, u, n_v, v, a);
+		a = 0;
+	} else a = compact_a(km, n_u, u, n_v, v, a);
+	if (mg_dbg_flag & MG_DBG_QNAME) mg_lc_stat.t_bt = realtime() - mg_lc_stat.t_bt;
+	return a;
 }
 
 mg_lchain_t *mg_lchain_gen(void *km, uint32_t hash, int qlen, int n_u, uint64_t *u, mg128_t *a)

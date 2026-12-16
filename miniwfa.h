@@ -42,6 +42,9 @@ typedef struct {
 	int64_t sub_iter; // in mwf_wfa_chain(), try the standard mode up to this many cells before the low-memory mode
 	// chaining heuristics
 	int32_t max_occ, kmer, min_len;
+	int32_t n_threads; // threads for one alignment, the caller's included; 0 or 1 to stay on the caller's. Same result either way
+	int32_t (*n_threads_now)(void *data); // if set, asked at each step wide enough to split: how many threads it may use now
+	void *n_threads_data;
 } mwf_opt_t;
 
 typedef struct {
@@ -73,6 +76,10 @@ void mwf_opt_init(mwf_opt_t *opt);
  * mwf_wfa_auto() calls mwf_wfa_exact() for penalty up to 5000. If fails,
  * it invokes mwf_wfa_chain() with a step size of 5000.
  *
+ * With opt->n_threads > 1, the wide wavefronts of a long alignment are split
+ * across up to that many threads, fewer if opt->n_threads_now says so. The
+ * result is the same as with one thread.
+ *
  * @param km      kalloc handler. Set to NULL to use malloc.
  * @param opt     parameters
  * @param tl      target sequence length
@@ -84,6 +91,17 @@ void mwf_opt_init(mwf_opt_t *opt);
 void mwf_wfa_exact(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r);
 void mwf_wfa_chain(void *km, const mwf_opt_t *opt, int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r);
 void mwf_wfa_auto(void *km, const mwf_opt_t *opt,  int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r);
+void mwf_wfa_auto_par(void *km, const mwf_opt_t *opt,  int32_t tl, const char *ts, int32_t ql, const char *qs, mwf_rst_t *r, int n_threads); // the same result
+
+/**
+ * k-mer similarity of two sequences: the k-mers (k <= 15) they share, each counted as often as it occurs in the
+ * sequence where it occurs less, as a fraction of the k-mers of s1 or of s2, whichever fraction is larger. Only k-mers
+ * of A, C, G and T count. It is 0 if either sequence is shorter than k. Otherwise, if s2 has no such k-mer, it is NaN
+ * (0/0); if only s1 has none, it is 0. mwf_wfa_chain() closes a gap of 10 kb or more on both sides whose similarity is
+ * below 0.02 as a deletion and an insertion, without aligning it. galign.c passes the query as s2 and aligns only at
+ * a similarity of at least 0.1, which NaN fails, so a query without such a k-mer leaves its gap unaligned.
+ */
+double mwf_ksim(void *km, int32_t l1, const char *s1, int32_t l2, const char *s2, int32_t k);
 
 // These functions are in "mwf-dbg.c". For debugging only.
 int32_t mwf_cigar2score(const mwf_opt_t *opt, int32_t n_cigar, const uint32_t *cigar, int32_t *tl, int32_t *ql);
