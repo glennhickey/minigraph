@@ -7,7 +7,14 @@ OBJS=		kalloc.o kthread.o algo.o sys.o gfa-base.o gfa-io.o gfa-aug.o gfa-bbl.o g
 			index.o lchain.o gchain1.o galign.o gcmisc.o map-algo.o cal_cov.o \
 			format.o gmap.o ggsimple.o ggen.o asm-call.o
 PROG=		minigraph
-LIBS=		-lz -lpthread -lm
+LIBS=		-lpthread -lm
+
+ifneq ($(sys_zlib),)
+	CPPFLAGS+=-DMG_SYS_ZLIB
+	LIBS+=-lz
+else
+	OBJS+=minigz.o
+endif
 
 ifneq ($(asan),)
 	CFLAGS+=-fsanitize=address
@@ -35,7 +42,7 @@ depend:
 
 algo.o: kalloc.h algo.h miniwfa.h kvec-km.h ksort.h
 asm-call.o: mgpriv.h minigraph.h gfa.h ggen.h bseq.h gfa-priv.h algo.h
-bseq.o: bseq.h kvec-km.h kalloc.h kseq.h
+bseq.o: bseq.h kvec-km.h kalloc.h kseq.h minigz.h
 cal_cov.o: mgpriv.h minigraph.h gfa.h gfa-priv.h algo.h kalloc.h
 format.o: kalloc.h mgpriv.h minigraph.h gfa.h
 galign.o: mgpriv.h minigraph.h gfa.h kalloc.h miniwfa.h
@@ -45,7 +52,7 @@ gfa-aug.o: gfa-priv.h gfa.h ksort.h
 gfa-base.o: gfa-priv.h gfa.h kstring.h khashl.h kalloc.h ksort.h
 gfa-bbl.o: gfa-priv.h gfa.h kalloc.h ksort.h kvec.h
 gfa-ed.o: gfa-priv.h gfa.h kalloc.h ksort.h khashl.h kdq.h kvec-km.h
-gfa-io.o: kstring.h gfa-priv.h gfa.h kseq.h
+gfa-io.o: kstring.h gfa-priv.h gfa.h kseq.h minigz.h
 ggen.o: kthread.h kalloc.h sys.h bseq.h ggen.h minigraph.h gfa.h mgpriv.h
 ggen.o: gfa-priv.h
 ggsimple.o: mgpriv.h minigraph.h gfa.h gfa-priv.h kalloc.h bseq.h algo.h
@@ -59,6 +66,7 @@ lchain.o: mgpriv.h minigraph.h gfa.h kalloc.h krmq.h
 main.o: mgpriv.h minigraph.h gfa.h gfa-priv.h sys.h ketopt.h
 map-algo.o: kalloc.h mgpriv.h minigraph.h gfa.h khashl.h ksort.h
 miniwfa.o: miniwfa.h kalloc.h
+minigz.o: minigz.h
 misc.o: mgpriv.h minigraph.h gfa.h ksort.h
 options.o: mgpriv.h minigraph.h gfa.h sys.h
 shortk.o: mgpriv.h minigraph.h gfa.h ksort.h kavl.h algo.h khashl.h kalloc.h

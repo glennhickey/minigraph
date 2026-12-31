@@ -1,4 +1,8 @@
+#ifdef MG_SYS_ZLIB
 #include <zlib.h>
+#else
+#include "minigz.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
