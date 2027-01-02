@@ -1,5 +1,9 @@
 #include <stdlib.h>
 #include <assert.h>
+#include <stdint.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "kthread.h"
 #include "kalloc.h"
 #include "bseq.h"
@@ -24,12 +28,16 @@ typedef struct {
 	int *seg_off, *n_seg;
 	mg_gchains_t **gcs;
 	mg_tbuf_t **buf;
+	uint64_t *ord;
+	int64_t *cost;
+	int64_t max_active_bp;
 	volatile int64_t rem_len; // total length of the fragments not mapped yet; for intra-sequence parallel chaining
 } step_t;
 
-static void worker_for(void *_data, long i, int tid) // kt_for() callback
+static void worker_for(void *_data, long k, int tid) // kt_for() callback
 {
     step_t *s = (step_t*)_data;
+	long i = s->ord? (int32_t)s->ord[k] : k;
 	int qlens[MG_MAX_SEG], j, off = s->seg_off[i], pe_ori = s->p->opt->pe_ori;
 	const char *qseqs[MG_MAX_SEG];
 	mg_tbuf_t *b = s->buf[tid];
@@ -48,8 +56,12 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 	} else {
 		mg_map_frag(s->p->gi, s->n_seg[i], qlens, qseqs, &s->gcs[off], b, s->p->opt, s->seq[off].name);
 	}
-	for (j = 0; j < s->n_seg[i]; ++j)
+	for (j = 0; j < s->n_seg[i]; ++j) {
 		__sync_fetch_and_sub(&s->rem_len, (int64_t)qlens[j]);
+		free(s->seq[off + j].seq); s->seq[off + j].seq = 0;
+		free(s->seq[off + j].qual); s->seq[off + j].qual = 0;
+		free(s->seq[off + j].comment); s->seq[off + j].comment = 0;
+	}
 #if 0 // for paired-end reads
 	for (j = 0; j < s->n_seg[i]; ++j) // flip the query strand and coordinate to the original read strand
 		if (s->n_seg[i] == 2 && ((j == 0 && (pe_ori>>1&1)) || (j == 1 && (pe_ori&1)))) {
@@ -100,10 +112,40 @@ static void *worker_pipeline(void *shared, int step, void *in)
 					s->seg_off[s->n_frag++] = j;
 					j = i;
 				}
+			if (p->n_threads > 1 && s->n_frag > 0 && !(p->opt->flag & MG_M_SR)) {
+				int64_t max_flen = 0;
+				for (i = 0; i < s->n_frag; ++i) {
+					int64_t fl = 0;
+					for (j = 0; j < s->n_seg[i]; ++j) fl += s->seq[s->seg_off[i] + j].l_seq;
+					if (fl > max_flen) max_flen = fl;
+				}
+				if (max_flen >= 65536) {
+					KMALLOC(0, s->ord, s->n_frag);
+					KMALLOC(0, s->cost, s->n_frag);
+					for (i = 0; i < s->n_frag; ++i) {
+						int64_t fl = 0;
+						uint32_t key;
+						for (j = 0; j < s->n_seg[i]; ++j) fl += s->seq[s->seg_off[i] + j].l_seq;
+						key = fl < INT32_MAX? (uint32_t)(INT32_MAX - (int32_t)fl) : 0U;
+						s->ord[i] = (uint64_t)key << 32 | (uint32_t)i;
+					}
+					radix_sort_gfa64(s->ord, s->ord + s->n_frag);
+					for (i = 0; i < s->n_frag; ++i) {
+						int fi = (int32_t)s->ord[i];
+						int64_t fl = 0;
+						for (j = 0; j < s->n_seg[fi]; ++j) fl += s->seq[s->seg_off[fi] + j].l_seq;
+						s->cost[i] = fl;
+					}
+					s->max_active_bp = (int64_t)p->n_threads * 32000000LL;
+					if (s->max_active_bp < 256000000LL) s->max_active_bp = 256000000LL;
+				}
+			}
 			return s;
 		} else free(s);
     } else if (step == 1) { // step 1: map
-		kt_for(p->n_threads, worker_for, in, ((step_t*)in)->n_frag);
+		step_t *s = (step_t*)in;
+		if (s->ord) kt_for_pool_lim(p->n_threads, worker_for, s, s->n_frag, s->cost, s->max_active_bp);
+		else kt_for(p->n_threads, worker_for, s, s->n_frag);
 		return in;
     } else if (step == 2) { // step 2: output
 		void *km = 0;
@@ -141,7 +183,11 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			}
 		}
 		free(s->gcs); free(s->seg_off); free(s->seq); // n_seg, rep_len and frag_gap were allocated with seg_off; no memory leak here
+		free(s->ord); free(s->cost);
 		if (km) km_destroy(km);
+#if defined(__linux__) && defined(__GLIBC__)
+		if (p->mini_batch_size >= (1LL<<28)) malloc_trim(0);
+#endif
 		if (mg_verbose >= 3)
 			fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %d sequences\n", __func__, realtime() - mg_realtime0, cputime() / (realtime() - mg_realtime0), s->n_seq);
 		free(s);

@@ -83,7 +83,7 @@ uint64_t *mg_chain_backtrack(void *km, int64_t n, const int32_t *f, const int64_
 
 static mg128_t *compact_a(void *km, int32_t n_u, uint64_t *u, int32_t n_v, int32_t *v, mg128_t *a)
 {
-	mg128_t *b, *w;
+	mg128_t *b, *w, *a_out;
 	uint64_t *u2;
 	int64_t i, j, k;
 
@@ -95,8 +95,9 @@ static mg128_t *compact_a(void *km, int32_t n_u, uint64_t *u, int32_t n_v, int32
 			b[k++] = a[v[k0 + (ni - j - 1)]];
 	}
 	kfree(km, v);
+	kfree(km, a);
 
-	// sort u[] and a[] by the target position, such that adjacent chains may be joined
+	// sort u[] and b[] by the target position, such that adjacent chains may be joined
 	KMALLOC(km, w, n_u);
 	for (i = k = 0; i < n_u; ++i) {
 		w[i].x = b[k].x, w[i].y = (uint64_t)k<<32|i;
@@ -104,16 +105,16 @@ static mg128_t *compact_a(void *km, int32_t n_u, uint64_t *u, int32_t n_v, int32
 	}
 	radix_sort_128x(w, w + n_u);
 	KMALLOC(km, u2, n_u);
+	KMALLOC(km, a_out, n_v);
 	for (i = k = 0; i < n_u; ++i) {
 		int32_t j = (int32_t)w[i].y, n = (int32_t)u[j];
 		u2[i] = u[j];
-		memcpy(&a[k], &b[w[i].y>>32], n * sizeof(mg128_t));
+		if (n > 0) memcpy(&a_out[k], &b[w[i].y>>32], n * sizeof(mg128_t));
 		k += n;
 	}
 	memcpy(u, u2, n_u * 8);
-	memcpy(b, a, k * sizeof(mg128_t)); // write _a_ to _b_ and deallocate _a_ because _a_ is oversized, sometimes a lot
-	kfree(km, a); kfree(km, w); kfree(km, u2);
-	return b;
+	kfree(km, w); kfree(km, u2); kfree(km, b);
+	return a_out;
 }
 
 static inline int32_t comput_sc(const mg128_t *ai, const mg128_t *aj, int32_t max_dist_x, int32_t max_dist_y, int32_t bw, float chn_pen_gap, float chn_pen_skip, int is_cdna, int n_seg)
@@ -316,6 +317,7 @@ typedef struct {
 	int64_t n;
 	int32_t *f, *t, *v;
 	int64_t *p;
+	int32_t *p32;
 	int32_t max_dist, max_dist_inner, bw, max_chn_skip, cap_rmq_size;
 	float chn_pen_gap, chn_pen_skip;
 	const int64_t *bnd;  // task g spans anchors [bnd[g], bnd[g+1])
@@ -328,7 +330,7 @@ static void lc_rmq_fill(const lc_par_t *ap, int64_t st_g, int64_t en_g, lc_buf_t
 {
 	const mg128_t *a = ap->a;
 	const int64_t n = ap->n;
-	int32_t *f = ap->f, *t = ap->t, *v = ap->v;
+	int32_t *f = ap->f, *t = ap->t, *v = ap->v, *p32 = ap->p32;
 	int64_t *p = ap->p;
 	const int32_t max_dist = ap->max_dist, max_dist_inner = ap->max_dist_inner, bw = ap->bw;
 	const int32_t max_chn_skip = ap->max_chn_skip, cap_rmq_size = ap->cap_rmq_size;
@@ -407,7 +409,8 @@ static void lc_rmq_fill(const lc_par_t *ap, int64_t st_g, int64_t en_g, lc_buf_t
 							if (++n_skip > max_chn_skip)
 								break;
 						}
-						if (p[j] >= 0) t[p[j]] = i;
+						int64_t pj = p32? p32[j] : p[j];
+						if (pj >= 0) t[pj] = i;
 					}
 					if (!kavl_itr_prev(lc_in, &itr)) break;
 					q = kavl_at(&itr);
@@ -417,8 +420,10 @@ static void lc_rmq_fill(const lc_par_t *ap, int64_t st_g, int64_t en_g, lc_buf_t
 		}
 		// set max
 		assert(max_j < 0 || (a[max_j].x < a[i].x && (int32_t)a[max_j].y < (int32_t)a[i].y));
-		f[i] = max_f, p[i] = max_j;
-		v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f; // v[] keeps the peak score up to i; f[] is the score ending at i, not always the peak
+		f[i] = max_f;
+		if (p32) p32[i] = (int32_t)max_j;
+		else p[i] = max_j;
+		if (v) v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f; // v[] keeps the peak score up to i; f[] is the score ending at i, not always the peak
 		if (mmax_f < max_f) mmax_f = max_f;
 		if (max_rmq_size < (int32_t)krmq_size(head, root)) max_rmq_size = krmq_size(head, root);
 	}
@@ -617,6 +622,238 @@ static uint64_t *lc_backtrack_par(void *km, int64_t n, const int32_t *f, const i
 	return u;
 }
 
+static int32_t mg_chain_bk_end32(int32_t max_drop, int32_t i0, const int32_t *f, const int32_t *p, int32_t *t)
+{
+	int32_t i = i0, end_i = -1, max_i = i, f0 = f[i0], max_s = 0;
+	if (i < 0 || t[i] != 0) return i;
+	do {
+		int32_t s;
+		t[i] = 2;
+		end_i = i = p[i];
+		s = i < 0? f0 : f0 - f[i];
+		if (s > max_s) max_s = s, max_i = i;
+		else if (max_s - s > max_drop) break;
+	} while (i >= 0 && t[i] == 0);
+	for (i = i0; i >= 0 && i != end_i; i = p[i])
+		t[i] = 0;
+	return max_i;
+}
+
+static uint64_t *mg_chain_backtrack32(void *km, int64_t n, const int32_t *f, const int32_t *p, int32_t *t, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
+									  int32_t extra_u, int32_t *n_u_, int32_t *n_v_, int32_t **v_)
+{
+	uint64_t *z64, *u;
+	int64_t i, k, n_z, n_v;
+	int32_t n_u, *v = 0;
+
+	*n_u_ = *n_v_ = 0, *v_ = 0;
+	for (i = 0, n_z = 0; i < n; ++i)
+		if (f[i] >= min_sc) ++n_z;
+	if (n_z == 0) return 0;
+	KMALLOC(km, z64, n_z);
+	for (i = 0, k = 0; i < n; ++i)
+		if (f[i] >= min_sc) z64[k++] = (uint64_t)(uint32_t)f[i] << 32 | (uint32_t)i;
+	radix_sort_64h(z64, z64 + n_z);
+
+	memset(t, 0, n * 4);
+	for (k = n_z - 1, n_v = n_u = 0; k >= 0; --k) {
+		int32_t zi = (int32_t)z64[k];
+		if (t[zi] == 0) {
+			int64_t n_v0 = n_v;
+			int32_t end_i = mg_chain_bk_end32(max_drop, zi, f, p, t), sc;
+			for (i = zi; i != end_i; i = p[i])
+				++n_v, t[i] = 1;
+			sc = i < 0? f[zi] : f[zi] - f[i];
+			if (sc >= min_sc && n_v > n_v0 && n_v - n_v0 >= min_cnt)
+				++n_u;
+			else n_v = n_v0;
+		}
+	}
+	if (n_u == 0) {
+		kfree(km, z64);
+		if (extra_u <= 0) return 0;
+		KMALLOC(km, u, extra_u);
+		return u;
+	}
+	assert(n_v < INT32_MAX);
+	KMALLOC(km, u, n_u + extra_u);
+	KMALLOC(km, v, n_v);
+	memset(t, 0, n * 4);
+	for (k = n_z - 1, n_v = n_u = 0; k >= 0; --k) {
+		int32_t zi = (int32_t)z64[k];
+		if (t[zi] == 0) {
+			int64_t cnt = 0;
+			int32_t end_i = mg_chain_bk_end32(max_drop, zi, f, p, t), sc;
+			for (i = zi; i != end_i; i = p[i])
+				++cnt, t[i] = 1;
+			sc = i < 0? f[zi] : f[zi] - f[i];
+			if (sc >= min_sc && cnt > 0 && cnt >= min_cnt) {
+				for (i = zi; i != end_i; i = p[i])
+					v[n_v++] = (int32_t)i;
+				u[n_u++] = (uint64_t)sc << 32 | cnt;
+			}
+		}
+	}
+	kfree(km, z64);
+	*n_u_ = n_u, *n_v_ = (int32_t)n_v, *v_ = v;
+	return u;
+}
+
+typedef struct {
+	int64_t n_u, m_u, n_v;
+	uint64_t *u;
+	int32_t *zk;
+	int64_t *vo;
+} bt_out32_t;
+
+typedef struct {
+	const int32_t *f, *p;
+	int32_t *t, *vt;
+	const uint64_t *z64;
+	uint64_t *zz; // (z64_idx << 32) | anchor_idx
+	const int64_t *tb;
+	int64_t *zb;
+	int64_t n_z, n_task, n_chunk, *cnt;
+	const uint64_t *ord;
+	int32_t min_cnt, min_sc, max_drop;
+	bt_out32_t *out;
+} bt_par32_t;
+
+static void bt_count_worker32(void *data, long c, int tid)
+{
+	bt_par32_t *b = (bt_par32_t*)data;
+	int64_t k, st = b->n_z * c / b->n_chunk, en = b->n_z * (c + 1) / b->n_chunk, *cnt = &b->cnt[c * b->n_task];
+	for (k = st; k < en; ++k) ++cnt[bt_task(b->tb, b->n_task, (int32_t)b->z64[k])];
+}
+
+static void bt_scatter_worker32(void *data, long c, int tid)
+{
+	bt_par32_t *b = (bt_par32_t*)data;
+	int64_t k, st = b->n_z * c / b->n_chunk, en = b->n_z * (c + 1) / b->n_chunk, *cnt = &b->cnt[c * b->n_task];
+	for (k = st; k < en; ++k) {
+		uint32_t zi = (uint32_t)b->z64[k];
+		int64_t l = cnt[bt_task(b->tb, b->n_task, (int32_t)zi)]++;
+		b->zz[l] = (uint64_t)k << 32 | zi;
+	}
+}
+
+static void bt_worker32(void *data, long kk, int tid)
+{
+	bt_par32_t *b = (bt_par32_t*)data;
+	int64_t j = (uint32_t)b->ord[kk], k, i, n_v = 0;
+	const uint64_t *zz = b->zz;
+	int32_t *v = &b->vt[b->tb[j]];
+	bt_out32_t *o = &b->out[j];
+	for (k = b->zb[j+1] - 1; k >= b->zb[j]; --k) {
+		int32_t zi = (int32_t)zz[k];
+		if (b->t[zi] == 0) {
+			int64_t n_v0 = n_v;
+			int32_t end_i = mg_chain_bk_end32(b->max_drop, zi, b->f, b->p, b->t), sc;
+			for (i = zi; i != end_i; i = b->p[i])
+				v[n_v++] = (int32_t)i, b->t[i] = 1;
+			sc = i < 0? b->f[zi] : b->f[zi] - b->f[i];
+			if (sc >= b->min_sc && n_v > n_v0 && n_v - n_v0 >= b->min_cnt) {
+				if (o->n_u == o->m_u) {
+					o->m_u = o->m_u? o->m_u<<1 : 16;
+					o->u = (uint64_t*)realloc(o->u, o->m_u * 8);
+					o->zk = (int32_t*)realloc(o->zk, o->m_u * 4);
+					o->vo = (int64_t*)realloc(o->vo, o->m_u * 8);
+				}
+				o->u[o->n_u] = (uint64_t)sc << 32 | (n_v - n_v0), o->zk[o->n_u] = (int32_t)(zz[k] >> 32), o->vo[o->n_u++] = n_v0;
+			} else n_v = n_v0;
+		}
+	}
+	o->n_v = n_v;
+}
+
+static uint64_t *lc_backtrack_par32(void *km, int64_t n, int32_t **f_, int32_t **p32_, int32_t **t_, int32_t min_cnt, int32_t min_sc, int32_t max_drop,
+									int64_t n_task, int64_t **tb_, uint64_t **ord_, int n_threads, int32_t *n_u_, int32_t *n_v_, int32_t **v_)
+{
+	bt_par32_t b;
+	mg128_t *m;
+	uint64_t *z64, *u;
+	int32_t *f = *f_, *p32 = *p32_, *t = *t_, *v = 0;
+	int64_t i, j, k, n_z, n_u, n_v, n_v_tot;
+	*n_u_ = *n_v_ = 0, *v_ = 0;
+	for (i = 0, n_z = 0; i < n; ++i)
+		if (f[i] >= min_sc) ++n_z;
+	if (n_z == 0) {
+		kfree(km, *ord_); *ord_ = 0;
+		kfree(km, *tb_); *tb_ = 0;
+		kfree(km, *t_); *t_ = 0;
+		kfree(km, *f_); *f_ = 0;
+		kfree(km, *p32_); *p32_ = 0;
+		return 0;
+	}
+	KMALLOC(km, z64, n_z);
+	for (i = 0, k = 0; i < n; ++i)
+		if (f[i] >= min_sc) z64[k++] = (uint64_t)(uint32_t)f[i] << 32 | (uint32_t)i;
+	radix_sort_64h_par(z64, z64 + n_z, n_threads);
+	memset(t, 0, n * 4);
+	memset(&b, 0, sizeof(b));
+	b.f = f, b.p = p32, b.t = t, b.z64 = z64, b.tb = *tb_, b.ord = *ord_, b.n_z = n_z, b.n_task = n_task;
+	b.min_cnt = min_cnt, b.min_sc = min_sc, b.max_drop = max_drop;
+	b.n_chunk = n_z < (int64_t)n_threads * 4? 1 : n_threads * 4;
+	KCALLOC(km, b.cnt, b.n_chunk * n_task);
+	KMALLOC(km, b.zb, n_task + 1);
+	KMALLOC(km, b.zz, n_z);
+	kt_for(n_threads, bt_count_worker32, &b, b.n_chunk);
+	for (j = 0, k = 0; j < n_task; ++j) {
+		int64_t c;
+		b.zb[j] = k;
+		for (c = 0; c < b.n_chunk; ++c) {
+			int64_t x = b.cnt[c * n_task + j];
+			b.cnt[c * n_task + j] = k, k += x;
+		}
+	}
+	b.zb[n_task] = k;
+	kt_for(n_threads, bt_scatter_worker32, &b, b.n_chunk);
+	kfree(km, z64);
+	b.z64 = 0;
+	KMALLOC(km, b.vt, n);
+	KCALLOC(km, b.out, n_task);
+	kt_for(n_threads, bt_worker32, &b, n_task);
+	kfree(km, b.zz); kfree(km, b.zb); kfree(km, b.cnt);
+	kfree(km, *ord_); *ord_ = 0;
+	kfree(km, *t_); *t_ = 0;
+	kfree(km, *f_); *f_ = 0;
+	kfree(km, *p32_); *p32_ = 0;
+	for (j = 0, n_u = 0, n_v_tot = 0; j < n_task; ++j)
+		n_u += b.out[j].n_u, n_v_tot += b.out[j].n_v;
+	if (n_u == 0) {
+		for (j = 0; j < n_task; ++j) {
+			free(b.out[j].u); free(b.out[j].zk); free(b.out[j].vo);
+		}
+		kfree(km, b.out); kfree(km, b.vt);
+		kfree(km, *tb_); *tb_ = 0;
+		return 0;
+	}
+	assert(n_v_tot < INT32_MAX);
+	KMALLOC(km, m, n_u);
+	for (j = 0, k = 0; j < n_task; ++j)
+		for (i = 0; i < b.out[j].n_u; ++i)
+			m[k].x = (uint64_t)(uint32_t)b.out[j].zk[i], m[k++].y = (uint64_t)j << 32 | i;
+	radix_sort_128x(m, m + n_u);
+	KMALLOC(km, u, n_u);
+	if (n_v_tot > 0) KMALLOC(km, v, n_v_tot);
+	for (k = n_u - 1, n_v = 0; k >= 0; --k) {
+		const bt_out32_t *o = &b.out[m[k].y>>32];
+		int64_t l = (uint32_t)m[k].y;
+		int32_t cnt = (int32_t)o->u[l];
+		u[n_u - 1 - k] = o->u[l];
+		memcpy(&v[n_v], &b.vt[b.tb[m[k].y>>32] + o->vo[l]], cnt * 4);
+		n_v += cnt;
+	}
+	assert(n_v == n_v_tot);
+	for (j = 0; j < n_task; ++j) {
+		free(b.out[j].u); free(b.out[j].zk); free(b.out[j].vo);
+	}
+	kfree(km, m); kfree(km, b.out); kfree(km, b.vt);
+	kfree(km, *tb_); *tb_ = 0;
+	*n_u_ = (int32_t)n_u, *n_v_ = (int32_t)n_v, *v_ = v;
+	return u;
+}
+
 /* Input:
  *   a[].x: tid<<33 | rev<<32 | tpos  (sorted)
  *   a[].y: flags<<40 | q_span<<32 | q_pos
@@ -627,13 +864,13 @@ static uint64_t *lc_backtrack_par(void *km, int64_t n, const int32_t *f, const i
 mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_skip, int cap_rmq_size, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
 					   int64_t n, mg128_t *a, int *n_u_, uint64_t **_u, void *km, int n_threads)
 {
-	int32_t *f, *t, *v, n_u, n_v, max_drop = bw;
-	int64_t *p, k, n_grp = 0, n_max = 0, n_task = 0;
+	int32_t *f, *t, *v = 0, *p32 = 0, n_u, n_v, max_drop = bw;
+	int64_t *p = 0, k, n_grp = 0, n_max = 0, n_task = 0;
 	int64_t *bnd = 0, *tb = 0;
 	uint64_t *u, *ord = 0;
 	lc_par_t ap;
 	lc_buf_t red;
-	int par, nt_used = 1;
+	int par, nt_used = 1, use32;
 
 	if (_u) *_u = 0, *n_u_ = 0;
 	if (n == 0 || a == 0) {
@@ -643,14 +880,16 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 	if (max_dist < bw) max_dist = bw;
 	if (max_dist_inner <= 0 || max_dist_inner >= max_dist) max_dist_inner = 0;
 	if (mg_dbg_flag & MG_DBG_QNAME) mg_lc_stat.t_fill = realtime();
-	KMALLOC(km, p, n);
+	use32 = (n <= INT32_MAX && min_sc >= 0);
+	if (use32) KMALLOC(km, p32, n);
+	else KMALLOC(km, p, n);
 	KMALLOC(km, f, n);
 	KCALLOC(km, t, n);
-	KMALLOC(km, v, n);
+	if (!use32 || (mg_dbg_flag & MG_DBG_LC_PROF)) KMALLOC(km, v, n);
 
 	memset(&ap, 0, sizeof(lc_par_t));
 	memset(&red, 0, sizeof(lc_buf_t));
-	ap.a = a, ap.n = n, ap.f = f, ap.t = t, ap.v = v, ap.p = p;
+	ap.a = a, ap.n = n, ap.f = f, ap.t = t, ap.v = v, ap.p = p, ap.p32 = p32;
 	ap.max_dist = max_dist, ap.max_dist_inner = max_dist_inner, ap.bw = bw;
 	ap.max_chn_skip = max_chn_skip, ap.cap_rmq_size = cap_rmq_size;
 	ap.chn_pen_gap = chn_pen_gap, ap.chn_pen_skip = chn_pen_skip;
@@ -713,7 +952,7 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 		int64_t i;
 		uint64_t h = 0x1234567890abcdefULL;
 		for (i = 0; i < n; ++i) // checksum of the DP result; must not depend on n_threads
-			h = (h ^ ((uint64_t)(uint32_t)f[i] << 32 | (uint32_t)v[i])) * 0x100000001b3ULL, h ^= (uint64_t)(p[i] + 1) + (h >> 29);
+			h = (h ^ ((uint64_t)(uint32_t)f[i] << 32 | (uint32_t)v[i])) * 0x100000001b3ULL, h ^= (uint64_t)((p32? (int64_t)p32[i] : p[i]) + 1) + (h >> 29);
 		fprintf(stderr, "LP\tn_iter=%ld\tmmax_f=%d\trmq_size=%d\tmp_max=%ld\tn_grp=%ld\tnt=%d\tfpv=%016lx\n", (long)red.n_iter, red.mmax_f, red.max_rmq_size,
 				(long)red.mp_max, (long)n_grp, nt_used, (unsigned long)h);
 		if (n_grp > 0) { // group-size distribution and the speedup it allows, plus the 8 largest groups
@@ -732,14 +971,20 @@ mg128_t *mg_lchain_rmq(int max_dist, int max_dist_inner, int bw, int max_chn_ski
 			for (j = 0; j < n_top; ++j) fprintf(stderr, "\t%ld", (long)top[j]);
 			fprintf(stderr, "\n");
 		}
+		if (use32 && v) { kfree(km, v); v = 0; }
 	}
 	kfree(km, bnd);
 
-	if (n_task > 1) u = lc_backtrack_par(km, n, f, p, v, t, min_cnt, min_sc, max_drop, n_task, tb, ord, n_threads, &n_u, &n_v);
-	else u = mg_chain_backtrack(km, n, f, p, v, t, min_cnt, min_sc, max_drop, 0, &n_u, &n_v);
+	if (use32) {
+		if (n_task > 1) u = lc_backtrack_par32(km, n, &f, &p32, &t, min_cnt, min_sc, max_drop, n_task, &tb, &ord, n_threads, &n_u, &n_v, &v);
+		else u = mg_chain_backtrack32(km, n, f, p32, t, min_cnt, min_sc, max_drop, 0, &n_u, &n_v, &v);
+	} else {
+		if (n_task > 1) u = lc_backtrack_par(km, n, f, p, v, t, min_cnt, min_sc, max_drop, n_task, tb, ord, n_threads, &n_u, &n_v);
+		else u = mg_chain_backtrack(km, n, f, p, v, t, min_cnt, min_sc, max_drop, 0, &n_u, &n_v);
+	}
 	kfree(km, ord); kfree(km, tb);
 	*n_u_ = n_u, *_u = u; // NB: note that u[] may not be sorted by score here
-	kfree(km, p); kfree(km, f); kfree(km, t);
+	kfree(km, p); kfree(km, p32); kfree(km, f); kfree(km, t);
 	if (n_u == 0) {
 		kfree(km, a); kfree(km, v);
 		a = 0;
