@@ -93,6 +93,11 @@ mg_bseq1_t *mg_bseq_read(mg_bseq_file_t *fp, int64_t chunk_size, int with_qual, 
 	}
 	if (ret < -1)
 		fprintf(stderr, "[WARNING]\033[1;31m wrong FASTA/FASTQ record. Continue anyway.\033[0m\n");
+	else if (ret == -1 && fp->s.seq == 0) {
+		free(ks->seq.s); ks->seq.s = 0; ks->seq.l = ks->seq.m = 0;
+		free(ks->qual.s); ks->qual.s = 0; ks->qual.l = ks->qual.m = 0;
+		free(ks->comment.s); ks->comment.s = 0; ks->comment.l = ks->comment.m = 0;
+	}
 	*n_ = a.n;
 	return a.a;
 }

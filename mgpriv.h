@@ -102,6 +102,7 @@ void mg_idx_cal_quantile(const mg_idx_t *gi, int32_t m, float f[], int32_t q[]);
 // the part of the index graph generation does not rebuild for every input file
 typedef struct mg_frz_s mg_frz_t;
 mg_frz_t *mg_frz_init(gfa_t *g, const mg_idxopt_t *io, int n_threads);
+mg_frz_t *mg_frz_init2(gfa_t *g, const mg_idxopt_t *io, int n_threads, const mg_mapopt_t *mo);
 int mg_frz_update(mg_frz_t *fz, const gfa_t *g, int n_threads);
 void mg_frz_destroy(mg_frz_t *fz);
 // the index of g: fz's frozen index, and fz's index of the other segments, built, or brought up to date given
@@ -177,6 +178,8 @@ void mg_str_reserve(void *km, kstring_t *s, int32_t len);
 
 void radix_sort_128x(mg128_t *beg, mg128_t *end);
 void radix_sort_128x_par(mg128_t *beg, mg128_t *end, int n_threads); // the same order as radix_sort_128x()
+void radix_sort_64h(uint64_t *beg, uint64_t *end);
+void radix_sort_64h_par(uint64_t *beg, uint64_t *end, int n_threads); // the same order as radix_sort_64h()
 void radix_sort_gfa64(uint64_t *beg, uint64_t *end);
 uint32_t ks_ksmall_uint32_t(size_t n, uint32_t arr[], size_t kk);
 

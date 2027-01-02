@@ -595,7 +595,7 @@ static void gc_pipe_worker(void *data, long k, int tid) // kt_for() callback: it
 	if (pp->state[i] != GC_FREE || !__sync_bool_compare_and_swap(&pp->state[i], GC_FREE, GC_HELPER)) return; // the DP has taken it
 	prog = __atomic_load_n(&pp->prog, __ATOMIC_ACQUIRE); // <= i, as the DP has not taken lchain i
 	if (w->km == 0) {
-		w->km = km_init(); // malloc-backed; the caller's arena is not thread-safe
+		w->km = km_init2(0, 0x10000); // malloc-backed (1 MiB core); the caller's arena is not thread-safe
 		KMALLOC(w->km, w->t, gp->n_ext);
 		for (j = 0; j < gp->n_ext; ++j) w->t[j] = -1;
 	}
@@ -929,13 +929,20 @@ static void bridge_worker(void *data, long k, int tid) // kt_for() callback: one
 	bridge_aux_t *aux = &bp->aux[tid];
 	bridge_task_t *t = &bp->task[k];
 	int32_t s, ed;
-	if (aux->km == 0) aux->km = km_init(); // malloc-backed; the caller's arena is not thread-safe
+	km_stat_t kmst;
+	if (aux->km == 0) aux->km = km_init2(0, 0x10000); // malloc-backed (1 MiB core); the caller's arena is not thread-safe
 	aux->n_llc = 0; // here llc is scratch that collects the vertices of this one search
 	t->status = bridge_search(aux, bp->kmer_size, bp->gdp_max_ed, bp->gdp_drop, &bp->lc[t->st + t->j0], &bp->lc[t->st + t->j], &ed);
 	t->ed = ed, t->n_v = aux->n_llc, t->v = 0;
 	if (aux->n_llc > 0) {
-		KMALLOC(aux->km, t->v, aux->n_llc);
+		KMALLOC(0, t->v, aux->n_llc);
 		for (s = 0; s < aux->n_llc; ++s) t->v[s] = aux->llc[s].v;
+	}
+	km_stat(aux->km, &kmst);
+	if (kmst.capacity > (1U<<24)) {
+		km_destroy(aux->km);
+		aux->km = km_init2(0, 0x10000);
+		aux->llc = 0, aux->m_llc = 0;
 	}
 }
 
@@ -1061,7 +1068,7 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 					if (lc[st + j].cnt > 0) {
 						if (lc[st + j].v != lc[st + j0].v) {
 							if (n_task == m_task) KEXPAND(km, task, m_task);
-							task[n_task].st = st, task[n_task].j0 = j0, task[n_task].j = j;
+							task[n_task].st = st, task[n_task].j0 = j0, task[n_task].j = j, task[n_task].v = 0;
 							++n_task;
 						}
 						j0 = j;
@@ -1130,8 +1137,9 @@ mg_gchains_t *mg_gchain_gen(void *km_dst, void *km, const gfa_t *g, const gfa_ed
 	}
 	assert(aux.n_a <= gc->n_a);
 	assert(ti == n_task);
-	for (i = 0; i < nt; ++i) // the recorded results live in the worker arenas
+	for (i = 0; i < nt; ++i)
 		if (waux[i].km) km_destroy(waux[i].km);
+	for (i = 0; i < n_task; ++i) free(task[i].v);
 	kfree(km, waux);
 	kfree(km, task);
 	kfree(km, keep);

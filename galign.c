@@ -51,6 +51,22 @@ static inline int32_t cigar_find_lc(const mg_gchains_t *gt, int32_t l_end, int32
 	return l;
 }
 
+static inline void copy_vseq_slice(const gfa_t *g, const gfa_edseq_t *es, uint32_t v, int32_t st, int32_t len, char *dst)
+{
+	if (len <= 0) return;
+	if (es) {
+		memcpy(dst, &es[v].seq[st], len);
+	} else if (!(v & 1)) {
+		memcpy(dst, &g->seg[v>>1].seq[st], len);
+	} else {
+		const gfa_seg_t *s = &g->seg[v>>1];
+		const uint8_t *src = (const uint8_t*)s->seq + (s->len - 1 - st);
+		int32_t i;
+		for (i = 0; i < len; ++i)
+			dst[i] = (char)gfa_comp_table[src[-i]];
+	}
+}
+
 // length of the target sequence between the anchor at qx on lc[l0] and the anchor at px on lc[l]
 static inline int32_t cigar_tlen(const gfa_t *g, const gfa_edseq_t *es, const mg_gchains_t *gt, int32_t l0, int32_t l, int32_t qx, int32_t px)
 {
@@ -60,7 +76,7 @@ static inline int32_t cigar_tlen(const gfa_t *g, const gfa_edseq_t *es, const mg
 	} else {
 		l_seq = g->seg[gt->lc[l0].v>>1].len - qx - 1;
 		for (k = l0 + 1; k < l; ++k)
-			l_seq += es[gt->lc[k].v].len;
+			l_seq += g->seg[gt->lc[k].v>>1].len;
 		l_seq += px + 1;
 	}
 	return l_seq;
@@ -77,17 +93,19 @@ static int32_t cigar_tseq(void *km, const gfa_t *g, const gfa_edseq_t *es, const
 		KREALLOC(km, *seq, *m_seq);
 	}
 	if (l == l0) { // on the same vertex
-		memcpy(*seq, &es[gt->lc[l0].v].seq[qx + 1], l_seq);
+		copy_vseq_slice(g, es, gt->lc[l0].v, qx + 1, l_seq, *seq);
 	} else {
 		uint32_t v = gt->lc[l0].v;
 		l_seq = g->seg[v>>1].len - qx - 1;
-		memcpy(*seq, &es[v].seq[qx + 1], l_seq);
+		copy_vseq_slice(g, es, v, qx + 1, l_seq, *seq);
 		for (k = l0 + 1; k < l; ++k) {
+			int32_t vl;
 			v = gt->lc[k].v;
-			memcpy(&(*seq)[l_seq], es[v].seq, es[v].len);
-			l_seq += es[v].len;
+			vl = g->seg[v>>1].len;
+			copy_vseq_slice(g, es, v, 0, vl, &(*seq)[l_seq]);
+			l_seq += vl;
 		}
-		memcpy(&(*seq)[l_seq], es[gt->lc[l].v].seq, px + 1);
+		copy_vseq_slice(g, es, gt->lc[l].v, 0, px + 1, &(*seq)[l_seq]);
 		l_seq += px + 1;
 	}
 	return l_seq;
@@ -391,9 +409,17 @@ static void cigar_worker(void *data, long k, int tid) // kt_for() callback: one 
 		fwrite(str, 1, n, stderr);
 		kfree(w->km_wfa, str);
 	}
-	if (rst.s >= 10000 && l_aln > 5000 && t->qlen > 5000) { // the memory hygiene heuristic of the serial code, per worker
-		km_destroy(w->km_wfa);
-		w->km_wfa = km_init2(0, 0x10000);
+	{
+		km_stat_t kmst;
+		km_stat(w->km_wfa, &kmst);
+		if (kmst.capacity > (1U<<24) || (rst.s >= 10000 && l_aln > 5000 && t->qlen > 5000)) { // recycle oversized worker WFA arenas
+			km_destroy(w->km_wfa);
+			w->km_wfa = km_init2(0, 0x10000);
+		}
+		if (w->m_seq > (1<<20)) {
+			free(w->seq);
+			w->seq = 0, w->m_seq = 0;
+		}
 	}
 }
 
@@ -512,9 +538,13 @@ void mg_gchain_cigar(void *km, const gfa_t *g, const gfa_edseq_t *es, const char
 					kfree(km2, rst.cigar);
 					if (guard == 0 && (mg_dbg_flag&MG_DBG_MINIWFA) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000)
 						fprintf(stderr, "WL\t%s\t%d\t%d\t%d\t%d\t%d\n", qname, i, (int32_t)q->y + 1, (int32_t)p->y - (int32_t)q->y, l_seq, rst.s);
-					if (rst.s >= 10000 && l_aln > 5000 && qlen > 5000) {
-						km_destroy(km2);
-						km2 = km_init2(km, 0);
+					{
+						km_stat_t kmst;
+						km_stat(km2, &kmst);
+						if (kmst.capacity > (1U<<24) || (rst.s >= 10000 && l_aln > 5000 && qlen > 5000)) {
+							km_destroy(km2);
+							km2 = km_init2(km, 0);
+						}
 					}
 					if (guard == 0 && (mg_dbg_flag&MG_DBG_MWF_SEQ) && l_seq > 5000 && qlen > 5000 && rst.s >= 10000) {
 						char *str;
@@ -597,11 +627,11 @@ void mg_gchain_gen_ds(void *km, const gfa_t *g, const gfa_edseq_t *es, const cha
 		for (j = 0, seq.l = 0; j < gc->cnt; ++j) { // extract the aligned sequence in the graph
 			int32_t k = gc->off + j;
 			uint32_t v = gt->lc[k].v;
-			int32_t slen = es[v].len;
+			int32_t slen = g->seg[v>>1].len;
 			int32_t st = j > 0? 0 : gc->p->ss;
 			int32_t en = j < gc->cnt - 1? slen : gc->p->ee;
 			assert(seq.l + (en - st) <= gc->p->aplen);
-			memcpy(&seq.s[seq.l], &es[v].seq[st], en - st);
+			copy_vseq_slice(g, es, v, st, en - st, &seq.s[seq.l]);
 			seq.l += en - st;
 		}
 		assert(seq.l == gc->p->aplen);

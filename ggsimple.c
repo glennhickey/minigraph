@@ -1001,13 +1001,13 @@ void mg_ggsimple_cigar(void *km, const mg_ggopt_t *opt, gfa_t *g, int32_t n_seq,
  * at least ggs_cut_sv_mult*s + ggs_cut_win bp from the cut.  A target that has no such anchor within a quarter of the piece length
  * is not cut: its pieces stay one.  The cuts depend on the contig, the graph and the options, not on the threads. */
 
-#define QP_FOREIGN UINT32_MAX // the key of a graph-unique anchor on a non-reference (rank>0) segment
+#define QP_FOREIGN 0x7fffffffU // the key of a graph-unique anchor on a non-reference (rank>0) segment
+#define QP_BATCH   128         // cut targets processed per batch to bound transient peak RSS
 
 typedef struct {
-	int32_t q;      // the minimizer's last base on the contig
-	uint32_t key;   // snid<<1 | strand of a graph-unique anchor on a reference segment; QP_FOREIGN otherwise
-	int64_t diag;   // reference position minus q, or plus q on the reverse strand: constant along a colinear run
-	int32_t seg_ok; // the k-mer is at least ggs_cut_seg bp from its segment's ends
+	int64_t diag;           // reference position minus q, or plus q on the reverse strand: constant along a colinear run
+	int32_t q;              // the minimizer's last base on the contig
+	uint32_t key:31, seg_ok:1; // snid<<1 | strand of a graph-unique anchor on a reference segment; QP_FOREIGN otherwise
 } qp_anc_t;
 
 typedef struct {
@@ -1166,16 +1166,13 @@ static void qp_join(void *data, long j, int tid) // kt_for() callback: one targe
 	qp_task_t *t = &s->task[j];
 	int32_t c;
 	size_t n = 0;
-	for (c = 0; c < t->n_part; ++c) n += s->pmv[t->p0 + c].n;
-	t->mv.n = t->mv.m = n;
-	KMALLOC(0, t->mv.a, n);
-	for (c = 0, n = 0; c < t->n_part; ++c) {
+	for (c = 0; c < t->n_part; ++c) {
 		mg128_v *mv = &s->pmv[t->p0 + c];
 		if (mv->n > 0) memcpy(&t->mv.a[n], mv->a, mv->n * sizeof(mg128_t));
 		n += mv->n;
 		free(mv->a);
 	}
-	KMALLOC(0, t->a, t->mv.n);
+	assert(n == t->mv.n);
 }
 
 static int32_t qp_range(const qp_shared_t *s, long r, int64_t *st, int64_t *en) // range r of all minimizers; returns the target of the first
@@ -1262,6 +1259,7 @@ static void qp_look(void *data, long b, int tid) // kt_for() callback: the minim
 			p->key = QP_FOREIGN, p->diag = 0, p->seg_ok = 0;
 		} else {
 			int64_t r = (int64_t)seg->soff + pos;
+			assert((uint32_t)seg->snid < (QP_FOREIGN >> 1));
 			p->key = (uint32_t)seg->snid<<1 | strand;
 			p->diag = strand? r + p->q : r - p->q;
 			p->seg_ok = (pos + 1 - gi->k >= opt->ggs_cut_seg && seg->len - 1 - pos >= opt->ggs_cut_seg);
@@ -1322,7 +1320,7 @@ static void qp_scan(void *data, long j, int tid) // kt_for() callback: one targe
 		if (d < db) best = i; // ties go to the smaller q, which comes first
 	}
 	if (best >= 0) t->cut = a[best].q + 1 - gi->k;
-	free(buf); free(ok); free(a); free(t->mv.a);
+	free(buf); free(ok);
 	t->a = 0, t->mv.a = 0, t->mv.n = t->mv.m = 0;
 }
 
@@ -1353,49 +1351,80 @@ mg_bseq1_t *mg_qpiece_split(const mg_idx_t *gi, const mg_ggopt_t *opt, int32_t n
 	}
 	s.gi = gi, s.opt = opt, s.seq = seq, s.task = task, s.n_task = n_task;
 	if (n_task > 0) {
-		int64_t n_part = 0, nb = 1LL << gi->b, b, acc, N;
-		int32_t r;
+		int32_t t0, t1;
+		int64_t nb = 1LL << gi->b;
 		int32_t W = opt->ggs_cut_win, W2 = opt->ggs_cut_reach > W? opt->ggs_cut_reach : W;
-		for (k = 0; k < n_task; ++k) { // the stretch searched around each target, and its parts
-			qp_task_t *t = &task[k];
-			t->cut = -1, t->n_ok = 0;
-			t->rs = t->tgt - t->rad - W2 - 1, t->re = t->tgt + t->rad + W2 + 1;
-			if (t->rs < 0) t->rs = 0;
-			if (t->re > seq[t->ctg].l_seq) t->re = seq[t->ctg].l_seq;
-			t->p0 = n_part, t->n_part = gi->k & 1? (t->re - t->rs + QP_PART - 1) / QP_PART : 1;
-			n_part += t->n_part;
-		}
-		KMALLOC(0, s.part, n_part);
-		for (k = 0, n_part = 0; k < n_task; ++k)
-			for (j = 0; j < task[k].n_part; ++j)
-				s.part[n_part++] = (uint64_t)k << 32 | j;
-		KCALLOC(0, s.pmv, n_part);
-		KCALLOC(0, s.tmp, n_threads);
-		kt_for(n_threads, qp_sketch, &s, n_part);
-		kt_for(n_threads, qp_join, &s, n_task);
-		for (k = 0; k < n_threads; ++k) free(s.tmp[k].a);
-		free(s.tmp); free(s.pmv); free(s.part);
-		KMALLOC(0, s.off, n_task + 1); // sort all minimizers by bucket, in n_rng ranges of the targets' minimizers together
-		for (k = 0, s.off[0] = 0; k < n_task; ++k) s.off[k + 1] = s.off[k] + task[k].mv.n;
-		N = s.off[n_task];
-		s.n_rng = n_threads;
-		KCALLOC(0, s.rpos, (size_t)s.n_rng << gi->b);
-		KMALLOC(0, s.bst, nb + 1);
-		KMALLOC(0, s.ord, N + 1);
-		kt_for(n_threads, qp_count, &s, s.n_rng);
-		for (b = 0, acc = 0; b < nb; ++b) {
-			s.bst[b] = acc;
-			for (r = 0; r < s.n_rng; ++r) {
-				int64_t c = s.rpos[(size_t)r << gi->b | b];
-				s.rpos[(size_t)r << gi->b | b] = acc, acc += c;
+		for (t0 = 0; t0 < n_task; t0 = t1) {
+			int32_t bn, c, r;
+			int64_t n_part = 0, b, acc, N;
+			t1 = t0 + QP_BATCH < n_task? t0 + QP_BATCH : n_task;
+			bn = t1 - t0;
+			s.task = task + t0, s.n_task = bn;
+			for (k = 0; k < bn; ++k) {
+				qp_task_t *t = &s.task[k];
+				t->cut = -1, t->n_ok = 0;
+				t->rs = t->tgt - t->rad - W2 - 1, t->re = t->tgt + t->rad + W2 + 1;
+				if (t->rs < 0) t->rs = 0;
+				if (t->re > seq[t->ctg].l_seq) t->re = seq[t->ctg].l_seq;
+				t->p0 = n_part, t->n_part = gi->k & 1? (t->re - t->rs + QP_PART - 1) / QP_PART : 1;
+				n_part += t->n_part;
+			}
+			KMALLOC(0, s.part, n_part);
+			for (k = 0, n_part = 0; k < bn; ++k)
+				for (j = 0; j < s.task[k].n_part; ++j)
+					s.part[n_part++] = (uint64_t)k << 32 | j;
+			KCALLOC(0, s.pmv, n_part);
+			KCALLOC(0, s.tmp, n_threads);
+			kt_for(n_threads, qp_sketch, &s, n_part);
+			for (k = 0; k < n_threads; ++k) free(s.tmp[k].a);
+			free(s.tmp); free(s.part);
+
+			KMALLOC(0, s.off, bn + 1);
+			for (k = 0, s.off[0] = 0; k < bn; ++k) {
+				size_t tn = 0;
+				for (c = 0; c < s.task[k].n_part; ++c)
+					tn += s.pmv[s.task[k].p0 + c].n;
+				s.task[k].mv.n = s.task[k].mv.m = tn;
+				s.off[k + 1] = s.off[k] + tn;
+			}
+			N = s.off[bn];
+			if (N > 0) {
+				mg128_t *mv_buf;
+				qp_anc_t *anc_buf;
+				KMALLOC(0, mv_buf, N);
+				KMALLOC(0, anc_buf, N);
+				for (k = 0; k < bn; ++k) {
+					s.task[k].mv.a = mv_buf + s.off[k];
+					s.task[k].a = anc_buf + s.off[k];
+				}
+				kt_for(n_threads, qp_join, &s, bn);
+				free(s.pmv);
+
+				s.n_rng = n_threads;
+				KCALLOC(0, s.rpos, (size_t)s.n_rng << gi->b);
+				KMALLOC(0, s.bst, nb + 1);
+				KMALLOC(0, s.ord, N + 1);
+				kt_for(n_threads, qp_count, &s, s.n_rng);
+				for (b = 0, acc = 0; b < nb; ++b) {
+					s.bst[b] = acc;
+					for (r = 0; r < s.n_rng; ++r) {
+						int64_t cnt = s.rpos[(size_t)r << gi->b | b];
+						s.rpos[(size_t)r << gi->b | b] = acc, acc += cnt;
+					}
+				}
+				s.bst[nb] = acc;
+				assert(acc == N);
+				kt_for(n_threads, qp_place, &s, s.n_rng);
+				kt_for(n_threads, qp_look, &s, (nb + QP_GRP - 1) / QP_GRP);
+				free(s.off); free(s.rpos); free(s.bst); free(s.ord);
+				kt_for(n_threads, qp_scan, &s, bn);
+				free(anc_buf); free(mv_buf);
+			} else {
+				for (k = 0; k < n_part; ++k) free(s.pmv[k].a);
+				free(s.pmv);
+				free(s.off);
 			}
 		}
-		s.bst[nb] = acc;
-		assert(acc == N);
-		kt_for(n_threads, qp_place, &s, s.n_rng);
-		kt_for(n_threads, qp_look, &s, (nb + QP_GRP - 1) / QP_GRP);
-		free(s.off); free(s.rpos); free(s.bst); free(s.ord);
-		kt_for(n_threads, qp_scan, &s, n_task);
 	}
 	for (k = 0; k < n_task; ++k) n_cut += (task[k].cut >= 0);
 

@@ -98,6 +98,8 @@ typedef struct kt_job_s {
 
 typedef struct kt_pool_s {
 	int n_threads, n_idle, stop;
+	const int64_t *cost;
+	int64_t max_cost, active_cost;
 	pthread_mutex_t mtx;
 	pthread_cond_t cv_work, cv_done;
 	kt_job_t *head;           // the jobs that may have items left
@@ -113,6 +115,8 @@ static kt_job_t *kt_pool_pick(kt_pool_t *p) // with p->mtx held
 	kt_job_t *j, *best = 0;
 	for (j = p->head; j; j = j->nxt) {
 		if (j->next >= j->n || j->n_free == 0) continue;
+		if (j->depth == 1 && p->cost && p->max_cost > 0 && j->n_in > 0 && p->active_cost + p->cost[j->next] > p->max_cost)
+			continue;
 		if (best == 0 || j->depth > best->depth || (j->depth == best->depth && j->prio < best->prio))
 			best = j;
 	}
@@ -160,11 +164,34 @@ static void *kt_pool_worker(void *data)
 		}
 		tid = j->free[--j->n_free];
 		++j->n_in;
-		pthread_mutex_unlock(&p->mtx);
-		kt_job_run(j, tid, 1, j->depth == 1); // between two items of the outer loop, look for a job to help
-		pthread_mutex_lock(&p->mtx);
-		j->free[j->n_free++] = tid;
-		if (--j->n_in == 0) pthread_cond_broadcast(&p->cv_done);
+		if (j->depth == 1) {
+			long item = __sync_fetch_and_add(&j->next, 1);
+			int64_t c;
+			if (item >= j->n) {
+				j->free[j->n_free++] = tid;
+				if (--j->n_in == 0) pthread_cond_broadcast(&p->cv_done);
+				continue;
+			}
+			c = (p->cost && p->max_cost > 0)? p->cost[item] : 0;
+			p->active_cost += c;
+			pthread_mutex_unlock(&p->mtx);
+			kt_pool_depth = 1;
+			kt_pool_prio = item;
+			j->func(j->data, item, tid);
+			kt_pool_depth = 0;
+			kt_pool_prio = 0;
+			pthread_mutex_lock(&p->mtx);
+			p->active_cost -= c;
+			j->free[j->n_free++] = tid;
+			if (c > 0 && j->next < j->n && p->n_idle > 0) pthread_cond_broadcast(&p->cv_work);
+			if (--j->n_in == 0) pthread_cond_broadcast(&p->cv_done);
+		} else {
+			pthread_mutex_unlock(&p->mtx);
+			kt_job_run(j, tid, 1, 0);
+			pthread_mutex_lock(&p->mtx);
+			j->free[j->n_free++] = tid;
+			if (--j->n_in == 0) pthread_cond_broadcast(&p->cv_done);
+		}
 	}
 	pthread_mutex_unlock(&p->mtx);
 	return 0;
@@ -196,15 +223,16 @@ static void kt_pool_job(kt_pool_t *p, int outer, int n_threads, void (*func)(voi
 	free(j.free);
 }
 
-void kt_for_pool(int n_threads, void (*func)(void*,long,int), void *data, long n)
+void kt_for_pool_lim(int n_threads, void (*func)(void*,long,int), void *data, long n, const int64_t *cost, int64_t max_cost)
 {
 	kt_pool_t p;
 	int i;
-	if (n_threads <= 1 || kt_pool_cur) {
+	if (n_threads <= 1 || kt_pool_cur || n <= 0) {
 		kt_for(n_threads, func, data, n);
 		return;
 	}
 	p.n_threads = n_threads, p.n_idle = 0, p.stop = 0, p.head = 0;
+	p.cost = cost, p.max_cost = max_cost, p.active_cost = 0;
 	pthread_mutex_init(&p.mtx, 0);
 	pthread_cond_init(&p.cv_work, 0);
 	pthread_cond_init(&p.cv_done, 0);
@@ -220,6 +248,11 @@ void kt_for_pool(int n_threads, void (*func)(void*,long,int), void *data, long n
 	pthread_mutex_destroy(&p.mtx);
 	pthread_cond_destroy(&p.cv_work);
 	pthread_cond_destroy(&p.cv_done);
+}
+
+void kt_for_pool(int n_threads, void (*func)(void*,long,int), void *data, long n)
+{
+	kt_for_pool_lim(n_threads, func, data, n, 0, 0);
 }
 
 int kt_for_in_pool(void)

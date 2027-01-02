@@ -538,6 +538,20 @@ static void gwf_build_he(gwf_edbuf_t *buf, const gfa_t *g, uint32_t v1, int32_t 
 // With $compact, a[] is compacted down to the feasible diagonals - it stays sorted by vd, as the callers require - and their
 // number is returned. Without it, a[] is left untouched and the scan stops at the first feasible diagonal, returning a
 // positive number. Either way a zero return means the whole wavefront is hopeless and the search can stop.
+static inline int32_t gwf_vlen(const gfa_t *g, const gfa_edseq_t *es, uint32_t v)
+{
+	return es? es[v].len : g->seg[v>>1].len;
+}
+
+static inline char gwf_vchar(const gfa_t *g, const gfa_edseq_t *es, uint32_t v, int32_t pos)
+{
+	if (es) return es[v].seq[pos];
+	{
+		const gfa_seg_t *s = &g->seg[v>>1];
+		return (v & 1)? (char)gfa_comp_table[(uint8_t)s->seq[s->len - 1 - pos]] : s->seq[pos];
+	}
+}
+
 static int32_t gwf_drop_infeasible(gwf_edbuf_t *buf, const gfa_t *g, const gfa_edseq_t *es, int32_t n_a, gwf_diag_t *a, int32_t ql, uint32_t v1, int32_t off1, int32_t s, int32_t s_term, int32_t compact)
 {
 	int32_t i, j, budget = s_term - s;
@@ -559,7 +573,7 @@ static int32_t gwf_drop_infeasible(gwf_edbuf_t *buf, const gfa_t *g, const gfa_e
 			last_v = v;
 		}
 		if (v == v1 && k <= off1) rem = off1 - k;
-		else rem = E < 0? -1 : E + (es[v].len - 1 - k);
+		else rem = E < 0? -1 : E + (gwf_vlen(g, es, v) - 1 - k);
 		if (rem >= 0 && rem - R <= budget) {
 			if (!compact) return n_a; // feasible, so the wavefront is not hopeless; a[] must not be touched
 			a[j++] = a[i];
@@ -660,6 +674,36 @@ static inline int32_t gwf_extend1(int32_t d, int32_t k, int32_t vl, const char *
 	return k;
 }
 
+static inline int32_t gwf_extend1_rev(int32_t d, int32_t k, int32_t vl, const char *fs, int32_t ql, const char *qs)
+{
+	int32_t max_k = (ql - d < vl? ql - d : vl) - 1;
+	const uint8_t *ufs = (const uint8_t*)fs;
+	const char *qs_ = qs + d + 1;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+	while (k + 7 < max_k) {
+		uint64_t x, y, m, rc, bad;
+		memcpy(&x, ufs + (vl - 9 - k), 8);
+		memcpy(&y, qs_ + k, 8);
+		x = __builtin_bswap64(x);
+		bad = ((x ^ 0x4040404040404040ULL) & 0xE8E8E8E8E8E8E8E8ULL) | (x & (x >> 3) & 0x0202020202020202ULL);
+		m = x & 0x0202020202020202ULL;
+		rc = x ^ 0x1515151515151515ULL ^ ((m << 3) | (m >> 1));
+		if (((rc ^ y) | bad) == 0) k += 8;
+		else break;
+	}
+#endif
+	while (k < max_k && (char)gfa_comp_table[ufs[vl - 2 - k]] == qs_[k])
+		++k;
+	return k;
+}
+
+static inline int32_t gwf_extend1_v(const gfa_t *g, const gfa_edseq_t *es, uint32_t v, int32_t vl, int32_t d, int32_t k, int32_t ql, const char *qs)
+{
+	if (es) return gwf_extend1(d, k, vl, es[v].seq, ql, qs);
+	return (v & 1)? gwf_extend1_rev(d, k, vl, g->seg[v>>1].seq, ql, qs)
+	              : gwf_extend1(d, k, vl, g->seg[v>>1].seq, ql, qs);
+}
+
 // keep a cell of the next wavefront if it is inside vertex v and the query; record (v,d) as forbidden if it is past v's end
 static inline void gwf_emit(void *km, gwf_diag_t *b, int32_t *m, gwf_intv_v *tmp_intv, uint32_t v, int32_t vl, int32_t ql, uint64_t vd, int32_t k, uint32_t xo, int32_t t)
 {
@@ -682,20 +726,48 @@ static void gwf_ed_extend_batch(void *km, const gfa_t *g, const gfa_edseq_t *es,
 {
 	int32_t j, m = 0;
 	uint32_t v = a->vd>>32;
-	int32_t vl = es[v].len;
-	const char *ts = es[v].seq;
+	int32_t vl = gwf_vlen(g, es, v);
 	gwf_diag_t *b;
 
 	// wfa_extend
-	for (j = 0; j < n; ++j) {
-		int32_t k, d = (int32_t)a[j].vd - GWF_DIAG_SHIFT;
-		k = gwf_extend1(d, a[j].k, vl, ts, ql, q);
-		a[j].xo += (uint32_t)(k - a[j].k) << 2;
-		a[j].k = k;
-		if (k == vl - 1 || d + k == ql - 1) { // drop out-of-bound cells; their a[j] is not used below with the bit set
-			gwf_diag_t *p;
-			kv_pushp(gwf_diag_t, km, *A, &p);
-			*p = a[j], p->xo |= 1;
+	if (es) {
+		const char *ts = es[v].seq;
+		for (j = 0; j < n; ++j) {
+			int32_t k, d = (int32_t)a[j].vd - GWF_DIAG_SHIFT;
+			k = gwf_extend1(d, a[j].k, vl, ts, ql, q);
+			a[j].xo += (uint32_t)(k - a[j].k) << 2;
+			a[j].k = k;
+			if (k == vl - 1 || d + k == ql - 1) { // drop out-of-bound cells; their a[j] is not used below with the bit set
+				gwf_diag_t *p;
+				kv_pushp(gwf_diag_t, km, *A, &p);
+				*p = a[j], p->xo |= 1;
+			}
+		}
+	} else if (!(v & 1)) {
+		const char *ts = g->seg[v>>1].seq;
+		for (j = 0; j < n; ++j) {
+			int32_t k, d = (int32_t)a[j].vd - GWF_DIAG_SHIFT;
+			k = gwf_extend1(d, a[j].k, vl, ts, ql, q);
+			a[j].xo += (uint32_t)(k - a[j].k) << 2;
+			a[j].k = k;
+			if (k == vl - 1 || d + k == ql - 1) {
+				gwf_diag_t *p;
+				kv_pushp(gwf_diag_t, km, *A, &p);
+				*p = a[j], p->xo |= 1;
+			}
+		}
+	} else {
+		const char *fs = g->seg[v>>1].seq;
+		for (j = 0; j < n; ++j) {
+			int32_t k, d = (int32_t)a[j].vd - GWF_DIAG_SHIFT;
+			k = gwf_extend1_rev(d, a[j].k, vl, fs, ql, q);
+			a[j].xo += (uint32_t)(k - a[j].k) << 2;
+			a[j].k = k;
+			if (k == vl - 1 || d + k == ql - 1) {
+				gwf_diag_t *p;
+				kv_pushp(gwf_diag_t, km, *A, &p);
+				*p = a[j], p->xo |= 1;
+			}
 		}
 	}
 
@@ -759,8 +831,8 @@ static void gwf_ed_extend(gwf_edbuf_t *buf, const gfa_edopt_t *opt, const gfa_t 
 		ooo = t.xo&1, v = t.vd >> 32; // vertex
 		d = (int32_t)t.vd - GWF_DIAG_SHIFT; // diagonal
 		k = t.k; // wavefront position on the vertex
-		vl = es[v].len; // $vl is the vertex length
-		k = gwf_extend1(d, k, vl, es[v].seq, ql, q);
+		vl = gwf_vlen(g, es, v); // $vl is the vertex length
+		k = gwf_extend1_v(g, es, v, vl, d, k, ql, q);
 		i = k + d; // query position
 		x0 = (t.xo >> 1) + ((k - t.k) << 1); // current anti diagonal
 
@@ -783,7 +855,7 @@ static void gwf_ed_extend(gwf_edbuf_t *buf, const gfa_edopt_t *opt, const gfa_t 
 				int32_t ol = av[j].ow;
 				int absent;
 				gwf_set64_put(buf->ha, (uint64_t)w<<32 | (i + 1), &absent); // test if ($w,$i) has been visited
-				if (q[i + 1] == es[w].seq[ol]) { // can be extended to the next vertex without a mismatch
+				if (q[i + 1] == gwf_vchar(g, es, w, ol)) { // can be extended to the next vertex without a mismatch
 					++n_ext;
 					if (absent) {
 						gwf_diag_t *p;

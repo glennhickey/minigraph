@@ -3,6 +3,9 @@
 #include <assert.h>
 #include <ctype.h>
 #include <pthread.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "kthread.h"
 #include "kalloc.h"
 #include "sys.h"
@@ -18,6 +21,36 @@ typedef struct {
 } maprst_t;
 
 typedef struct {
+	const char *fn;
+	maprst_t *r;
+	pthread_mutex_t mtx;
+	pthread_cond_t cv;
+	int go;
+} ggen_load_t;
+
+static void ggen_load_init(ggen_load_t *p)
+{
+	memset(p, 0, sizeof(*p));
+	pthread_mutex_init(&p->mtx, 0);
+	pthread_cond_init(&p->cv, 0);
+}
+
+static void ggen_load_destroy(ggen_load_t *p)
+{
+	pthread_mutex_destroy(&p->mtx);
+	pthread_cond_destroy(&p->cv);
+}
+
+static void ggen_load_wake(ggen_load_t *p)
+{
+	if (p == 0) return;
+	pthread_mutex_lock(&p->mtx);
+	p->go = 1;
+	pthread_cond_signal(&p->cv);
+	pthread_mutex_unlock(&p->mtx);
+}
+
+typedef struct {
 	const mg_mapopt_t *opt;
 	const mg_idx_t *gi;
 	mg_tbuf_t **buf;
@@ -25,6 +58,9 @@ typedef struct {
 	uint64_t *ord; // sequence indices sorted by length in the descending order
 	int32_t *off;  // --dbg-qname: where each sequence starts on its contig, if it is a piece of one
 	volatile int64_t rem_len; // total length of the sequences not mapped yet; for intra-sequence parallel chaining
+	int64_t preload_thresh;
+	ggen_load_t *ld;
+	volatile int ld_woke;
 } step_t;
 
 static void worker_for(void *_data, long i, int tid) // kt_for() callback
@@ -42,7 +78,10 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 					__func__, s->r->seq[i].name);
 	}
 	s->r->gcs[i] = mg_map(s->gi, s->r->seq[i].l_seq, s->r->seq[i].seq, s->buf[tid], s->opt, s->r->seq[i].name);
-	__sync_fetch_and_sub(&s->rem_len, (int64_t)s->r->seq[i].l_seq);
+	if (__sync_sub_and_fetch(&s->rem_len, (int64_t)s->r->seq[i].l_seq) <= s->preload_thresh
+		&& s->ld && !__atomic_load_n(&s->ld_woke, __ATOMIC_RELAXED)
+		&& __sync_bool_compare_and_swap(&s->ld_woke, 0, 1))
+		ggen_load_wake(s->ld);
 }
 
 static maprst_t *ggen_load(const char *fn)
@@ -80,17 +119,12 @@ static void mg_free_maprst(maprst_t *r)
 	free(r);
 }
 
-typedef struct {
-	const char *fn;
-	maprst_t *r;
-	maprst_t *old; // an earlier file's results, which the thread frees, off the main thread's path
-} ggen_load_t;
-
-static void *ggen_load_thread(void *data) // for reading the next file while mapping the current one
+static void *ggen_load_thread(void *data) // for reading the next file when mapping nears the end of the current one
 {
 	ggen_load_t *p = (ggen_load_t*)data;
-	mg_free_maprst(p->old);
-	p->old = 0;
+	pthread_mutex_lock(&p->mtx);
+	while (!p->go) pthread_cond_wait(&p->cv, &p->mtx);
+	pthread_mutex_unlock(&p->mtx);
 	p->r = ggen_load(p->fn);
 	return 0;
 }
@@ -141,7 +175,7 @@ static void ggen_freer_start(ggen_freer_t *f, mg_tbuf_t **buf, int n_threads)
 }
 
 // fr, if not NULL, destroys the buffers of the mapping threads; the next call waits for it to finish
-static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, int n_threads, ggen_freer_t *fr)
+static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, int n_threads, ggen_freer_t *fr, ggen_load_t *ld)
 {
 	step_t s;
 	int i;
@@ -160,10 +194,28 @@ static void ggen_map(const mg_idx_t *gi, const mg_mapopt_t *opt, maprst_t *r, in
 		s.rem_len += r->seq[i].l_seq;
 	}
 	radix_sort_gfa64(s.ord, s.ord + r->n_seq);
+	int64_t *cost = 0, max_active_bp;
 	s.buf = ggen_tbuf_init(n_threads);
 	for (i = 0; i < n_threads; ++i)
 		mg_tbuf_set_par(s.buf[i], n_threads, &s.rem_len);
-	kt_for_pool(n_threads, worker_for, &s, r->n_seq); // idle threads help the sequences still being mapped
+	KMALLOC(0, cost, r->n_seq);
+	for (i = 0; i < r->n_seq; ++i)
+		cost[i] = r->seq[(int32_t)s.ord[i]].l_seq;
+	max_active_bp = (int64_t)n_threads * 24000000LL;
+	if (max_active_bp < 256000000LL) max_active_bp = 256000000LL;
+	s.preload_thresh = (int64_t)n_threads * 36000000LL;
+	if (s.preload_thresh < 768000000LL) s.preload_thresh = 768000000LL;
+	s.ld = ld, s.ld_woke = 0;
+	if (ld && s.rem_len <= s.preload_thresh) {
+		s.ld_woke = 1;
+		ggen_load_wake(ld);
+	}
+	kt_for_pool_lim(n_threads, worker_for, &s, r->n_seq, cost, max_active_bp); // idle threads help the sequences still being mapped
+	if (ld && !s.ld_woke) {
+		s.ld_woke = 1;
+		ggen_load_wake(ld);
+	}
+	free(cost);
 	free(s.ord); free(s.off);
 	if (mg_dbg_flag & MG_DBG_QNAME)
 		fprintf(stderr, "QW\t%d\t%.3f\t%.3f\t%d\n", r->n_seq, realtime() - rt0, cputime() - cpu0, n_threads);
@@ -183,11 +235,11 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	mg_frz_t *fz = 0;
 	int32_t *old2new = 0; // what the last file did to the segment ids; see gfa_augment()
 	ggen_freer_t fr = {0,0,0};
-	maprst_t *prev = 0;   // the last file's results, for the next loader thread to free
 	if (g == 0) return -1;
 	if (n_fn <= 0) return 0;
 	opt.flag |= MG_M_NO_DS | MG_M_GGEN; // the ds tag is only used for GAF output
-	ld.fn = fn[0], ld.old = 0;
+	ggen_load_init(&ld);
+	ld.fn = fn[0], ld.go = 1;
 	pthread_create(&tid, 0, ggen_load_thread, &ld);
 	for (i = 0; i < n_fn; ++i) {
 		mg_idx_t *gi;
@@ -198,14 +250,20 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 				fz = 0;
 			}
 			if (fz == 0) {
-				fz = mg_frz_init(g, ipt, n_threads);
+				ggen_freer_wait(&fr);
+				fz = mg_frz_init2(g, ipt, n_threads, &opt);
 				free(old2new), old2new = 0; // no index to update
 			}
 			gi = fz? mg_index_frz(g, ipt, n_threads, &opt, fz, old2new) : 0;
-		} else gi = mg_index(g, ipt, n_threads, &opt);
+		} else {
+			ggen_freer_wait(&fr);
+			gi = mg_index(g, ipt, n_threads, &opt);
+		}
 		if (gi == 0) {
+			ggen_load_wake(&ld);
 			pthread_join(tid, 0);
-			mg_free_maprst(ld.r); mg_free_maprst(prev);
+			mg_free_maprst(ld.r);
+			ggen_load_destroy(&ld);
 			mg_frz_destroy(fz);
 			free(old2new);
 			ggen_freer_wait(&fr);
@@ -213,14 +271,19 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 		}
 		pthread_join(tid, 0);
 		if ((r = ld.r) == 0) {
+			ggen_load_destroy(&ld);
 			ggen_freer_wait(&fr);
+			mg_frz_destroy(fz);
+			free(old2new);
 			return -1;
 		}
+		int64_t r_bp = 0;
+		int k;
+		for (k = 0; k < r->n_seq; ++k) r_bp += r->seq[k].l_seq;
 		if (i + 1 < n_fn) {
-			ld.fn = fn[i+1], ld.old = prev;
+			ld.fn = fn[i+1], ld.r = 0, ld.go = (r_bp <= 512000000LL);
 			pthread_create(&tid, 0, ggen_load_thread, &ld);
-		} else mg_free_maprst(prev);
-		prev = 0;
+		}
 		if (fz) KREALLOC(0, old2new, g->n_seg);
 		if ((go->flag & MG_G_PIECES) && (opt0->flag & MG_M_CIGAR)) { // map long contigs as pieces; ggsimple puts them together
 			maprst_t pr;
@@ -228,21 +291,25 @@ int mg_ggen_aug(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 			int j;
 			pr.seq = mg_qpiece_split(gi, go, r->n_seq, r->seq, n_threads, &pr.n_seq, &pc); // views into r->seq[]
 			KCALLOC(0, pr.gcs, pr.n_seq);
-			ggen_map(gi, &opt, &pr, n_threads, &fr);
+			ggen_map(gi, &opt, &pr, n_threads, &fr, (i + 1 < n_fn && r_bp > 512000000LL)? &ld : 0);
 			mg_ggsimple_cigar(0, go, g, pr.n_seq, pr.seq, pr.gcs, pc, old2new);
 			for (j = 0; j < pr.n_seq; ++j) mg_gchain_free(pr.gcs[j]);
 			free(pr.gcs); free(pr.seq); free(pc);
 		} else {
-			ggen_map(gi, &opt, r, n_threads, &fr);
+			ggen_map(gi, &opt, r, n_threads, &fr, (i + 1 < n_fn && r_bp > 512000000LL)? &ld : 0);
 			if (opt0->flag & MG_M_CIGAR)
 				mg_ggsimple_cigar(0, go, g, r->n_seq, r->seq, r->gcs, 0, old2new);
 			else
 				mg_ggsimple(0, go, g, r->n_seq, r->seq, r->gcs, old2new);
 		}
-		prev = r; // freed by the next loader thread
+		mg_free_maprst(r);
+		ggen_freer_wait(&fr);
+#if defined(__linux__) && defined(__GLIBC__)
+		if (r_bp >= (1LL<<28)) malloc_trim(0);
+#endif
 		if (fz == 0) mg_idx_destroy(gi); // fz keeps its index, to update it for the next file
 	}
-	mg_free_maprst(prev);
+	ggen_load_destroy(&ld);
 	ggen_freer_wait(&fr);
 	mg_frz_destroy(fz);
 	free(old2new);
@@ -262,7 +329,7 @@ int mg_ggen_cov(gfa_t *g, int32_t n_fn, const char **fn, const mg_idxopt_t *ipt,
 	for (i = 0; i < n_fn; ++i) {
 		maprst_t *r;
 		if ((r = ggen_load(fn[i])) == 0) return -1;
-		ggen_map(gi, &opt, r, n_threads, 0);
+		ggen_map(gi, &opt, r, n_threads, 0, 0);
 		mg_cov_asm(g, r->n_seq, r->gcs, go->min_mapq, go->min_map_len, cov_seg, cov_link);
 		mg_free_maprst(r);
 	}
@@ -281,7 +348,7 @@ int mg_ggen_call(gfa_t *g, const char *fn, const mg_idxopt_t *ipt, const mg_mapo
 	maprst_t *r;
 	if ((gi = mg_index(g, ipt, n_threads, &opt)) == 0) return -1;
 	if ((r = ggen_load(fn)) == 0) return -1;
-	ggen_map(gi, &opt, r, n_threads, 0);
+	ggen_map(gi, &opt, r, n_threads, 0, 0);
 	mg_call_asm(g, r->n_seq, r->seq, r->gcs, go->min_mapq, go->min_map_len);
 	mg_free_maprst(r);
 	mg_idx_destroy(gi);

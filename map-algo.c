@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include "kalloc.h"
 #include "mgpriv.h"
 #include "khashl.h"
@@ -14,6 +15,29 @@ struct mg_tbuf_s {
 	volatile int64_t *rem_len; // total length of the query sequences not finished yet; shared by all buffers
 	int32_t dbg_off;           // --dbg-qname: where the query starts on its contig, if it is a piece of one
 };
+
+static void mg_tbuf_trim_km(mg_tbuf_t *b, const mg_mapopt_t *opt, int strict_leak_check, const char *qname)
+{
+	km_stat_t kmst;
+	int nt_pool;
+	size_t cap_thr;
+	if (!b || !b->km) return;
+	km_stat(b->km, &kmst);
+	if (kmst.n_blocks != kmst.n_cores) {
+		if (strict_leak_check) {
+			fprintf(stderr, "[E::%s] memory leak at %s\n", __func__, qname? qname : "?");
+			abort();
+		}
+		return;
+	}
+	nt_pool = b->n_threads > 1? b->n_threads : 1;
+	cap_thr = opt->cap_kalloc > 0? (size_t)opt->cap_kalloc / (size_t)nt_pool : 0;
+	if (opt->cap_kalloc >= (1LL<<26) && cap_thr < (1U<<26)) cap_thr = 1U<<26;
+	if (kmst.largest > (1U<<26) || (cap_thr > 0 && kmst.capacity > cap_thr)) {
+		km_destroy(b->km);
+		b->km = km_init();
+	}
+}
 
 mg_tbuf_t *mg_tbuf_init(void)
 {
@@ -96,7 +120,7 @@ static void collect_minimizers(void *km, const mg_mapopt_t *opt, const mg_idx_t 
 // occurrence filter in collect_matches() and generate a huge number of anchors. Cf. mm_seed_mz_flt() in minimap2;
 // unlike minimap2 we keep the minimizers and let collect_matches() treat them as repetitive, so that they still
 // count towards rep_len and thus towards mapping quality.
-static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ_frac)
+static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ_frac, int n_threads)
 {
 	mg128_t *a;
 	size_t i, j, st;
@@ -104,7 +128,7 @@ static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ
 	KMALLOC(km, a, mv->n);
 	for (i = 0; i < mv->n; ++i)
 		a[i].x = mv->a[i].x>>8, a[i].y = i; // the lowest 8 bits of x keep the k-mer span; collect_matches() keys on x>>8
-	radix_sort_128x(a, a + mv->n);
+	radix_sort_128x_par(a, a + mv->n, mv->n >= 1048576? n_threads : 1);
 	for (st = 0, i = 1; i <= mv->n; ++i) {
 		if (i == mv->n || a[i].x != a[st].x) {
 			int64_t cnt = i - st;
@@ -122,7 +146,7 @@ static void mm_seed_mz_flt(void *km, mg128_v *mv, int32_t q_occ_max, float q_occ
 // the reference has as N, such as 1q12, 16q11 or Yq12 in GRCh38 - passes it and floods chaining with anchors. Flag
 // (as mm_seed_mz_flt() does) every query copy of a minimizer whose anchors would exceed q_anchor_max. A minimizer at
 // or over max_occ in the graph is repetitive already, so this changes nothing where the graph holds the array.
-static void mm_seed_mz_flt_anchors(void *km, const mg_idx_t *gi, mg128_v *mv, int32_t max_occ, int64_t q_anchor_max)
+static void mm_seed_mz_flt_anchors(void *km, const mg_idx_t *gi, mg128_v *mv, int32_t max_occ, int64_t q_anchor_max, int n_threads)
 {
 	mg128_t *a;
 	size_t i, j, st;
@@ -133,7 +157,7 @@ static void mm_seed_mz_flt_anchors(void *km, const mg_idx_t *gi, mg128_v *mv, in
 	KMALLOC(km, a, mv->n);
 	for (i = 0; i < mv->n; ++i)
 		a[i].x = mv->a[i].x>>8, a[i].y = i;
-	radix_sort_128x(a, a + mv->n);
+	radix_sort_128x_par(a, a + mv->n, mv->n >= 1048576? n_threads : 1);
 	for (st = 0, i = 1; i <= mv->n; ++i) {
 		if (i == mv->n || a[i].x != a[st].x) {
 			int64_t cnt = i - st;
@@ -158,8 +182,8 @@ KSORT_INIT(heap, mg128_t, heap_lt)
 
 typedef struct {
 	uint32_t n;      // number of hits, n_fr of them in fr[] and the rest in cr[]
-	uint32_t q_pos, q_span;
-	uint32_t seg_id:31, is_tandem:1;
+	uint32_t q_pos;
+	uint32_t q_span:8, seg_id:23, is_tandem:1;
 	uint32_t n_fr;
 	const uint64_t *cr, *fr;
 } mg_match_t;
@@ -220,7 +244,7 @@ static void seed_look_worker(void *data, long k, int tid) // kt_for() callback
 }
 
 // With n_threads > 1 (and no merge) the index lookups, which take most of the time, are made in parallel first.
-static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_idx_t *gi, const mg128_v *mv, int64_t *n_a, int *rep_len, int *n_mini_pos, int32_t **mini_pos,
+static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_idx_t *gi, mg128_v *mv, int64_t *n_a, int *rep_len, int *n_mini_pos, int32_t **mini_pos,
 								   int merge, uint64_t **mb, int n_threads)
 {
 	int rep_st = 0, rep_en = 0, n_m, par;
@@ -288,10 +312,12 @@ static mg_match_t *collect_matches(void *km, int *_n_m, int max_occ, const mg_id
 	}
 	*rep_len += rep_en - rep_st;
 	*_n_m = n_m;
+	kfree(km, mv->a);
+	mv->a = 0;
 	return m;
 }
 
-static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max_occ, const mg_idx_t *gi, const char *qname, const mg128_v *mv, int qlen, int64_t *n_a, int *rep_len,
+static mg128_t *collect_seed_hits_heap(void *km, const mg_mapopt_t *opt, int max_occ, const mg_idx_t *gi, const char *qname, mg128_v *mv, int qlen, int64_t *n_a, int *rep_len,
 								  int *n_mini_pos, int32_t **mini_pos)
 {
 	int i, n_m, heap_size = 0;
@@ -417,9 +443,10 @@ static void seed_hit_worker(void *data, long k, int tid) // kt_for() callback
 static __thread double seed_dbg_rt[3]; // --dbg-qname: wall time of collect_seed_hits()'s lookups, anchors and sorting
 
 // With n_threads > 1 the anchors are made and sorted in parallel, into the same array.
-static mg128_t *collect_seed_hits(void *km, const mg_mapopt_t *opt, int max_occ, const mg_idx_t *gi, const char *qname, const mg128_v *mv, int qlen, int64_t *n_a, int *rep_len,
+static mg128_t *collect_seed_hits(mg_tbuf_t *b, const mg_mapopt_t *opt, int max_occ, const mg_idx_t *gi, const char *qname, mg128_v *mv, int qlen, int64_t *n_a, int *rep_len,
 								  int *n_mini_pos, int32_t **mini_pos, int n_threads)
 {
+	void *km = b->km;
 	int i, n_m;
 	mg_match_t *m;
 	mg128_t *a;
@@ -705,7 +732,8 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	mg128_t *a;
 	mg128_v mv = {0,0,0};
 	mg_lchain_t *lc;
-	char *seq_cat;
+	char *seq_cat = 0;
+	const char *qseq_cat;
 	km_stat_t kmst;
 	float tmp, chn_pen_gap, chn_pen_skip;
 	mg_dbg_clk_t clk;
@@ -725,11 +753,13 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 
 	if (mg_dbg_flag & MG_DBG_QNAME) dbg_clk_start(&clk);
 	collect_minimizers(b->km, opt, gi, n_segs, qlens, seqs, &mv, mg_par_threads(b, opt, qlen_sum));
-	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(b->km, &mv, opt->occ_max1, opt->q_occ_frac);
-	if (opt->q_anchor_max > 0) mm_seed_mz_flt_anchors(b->km, gi, &mv, opt->occ_max1, opt->q_anchor_max);
+	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(b->km, &mv, opt->occ_max1, opt->q_occ_frac, mg_par_threads(b, opt, qlen_sum));
+	if (opt->q_anchor_max > 0) mm_seed_mz_flt_anchors(b->km, gi, &mv, opt->occ_max1, opt->q_anchor_max, mg_par_threads(b, opt, qlen_sum));
 	if (mg_dbg_flag & MG_DBG_QNAME) rt_sk = realtime() - clk.rt;
 	if (opt->flag & MG_M_HEAP_SORT) a = collect_seed_hits_heap(b->km, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos);
-	else a = collect_seed_hits(b->km, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos, mg_par_threads(b, opt, qlen_sum));
+	else a = collect_seed_hits(b, opt, opt->occ_max1, gi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos, mg_par_threads(b, opt, qlen_sum));
+	if (mv.a) kfree(b->km, mv.a);
+	mv.a = 0;
 
 	if (mg_dbg_flag & MG_DBG_SEED) {
 		fprintf(stderr, "RS\t%d\n", rep_len);
@@ -785,7 +815,6 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	}
 
 	b->frag_gap = max_chain_gap_ref;
-	kfree(b->km, mv.a);
 	if (mg_dbg_flag & MG_DBG_QNAME) rt_cl = realtime();
 
 	if (n_lc) {
@@ -807,10 +836,15 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	if (mg_dbg_flag & MG_DBG_LCHAIN)
 		mg_print_lchain(stdout, gi, n_lc, lc, a, qname);
 
-	KMALLOC(b->km, seq_cat, qlen_sum);
-	for (i = l = 0; i < n_segs; ++i) {
-		strncpy(&seq_cat[l], seqs[i], qlens[i]);
-		l += qlens[i];
+	if (n_segs == 1) {
+		qseq_cat = seqs[0];
+	} else {
+		KMALLOC(b->km, seq_cat, qlen_sum);
+		for (i = l = 0; i < n_segs; ++i) {
+			memcpy(&seq_cat[l], seqs[i], qlens[i]);
+			l += qlens[i];
+		}
+		qseq_cat = seq_cat;
 	}
 	gc_rescue.mask_level = opt->mask_level, gc_rescue.pri_ratio = opt->pri_ratio, gc_rescue.min_diff = gi->k * 2;
 	gc_rescue.best_n = (opt->flag & MG_M_PRINT_2ND)? opt->best_n : 0; // a secondary chain that is not printed is as good as filtered
@@ -827,13 +861,14 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 				(long)st->n_spec, (long)st->n_miss, (long)st->dst_spec, (long)st->dst_dp, st->cpu_max, st->n_src, st->cpu_src);
 	}
 	nt_dbg = mg_par_threads(b, opt, qlen_sum);
-	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, opt->gdp_max_iter, n_segs, seq_cat,
+	gcs[0] = mg_gchain_gen(0, b->km, gi->g, gi->es, n_gc, u, lc, a, hash, opt->min_gc_cnt, opt->min_gc_score, opt->gdp_max_ed, opt->gdp_drop, opt->gdp_max_iter, n_segs, qseq_cat,
 						   nt_dbg); // the gap-count threshold is inside
 	if (mg_dbg_flag & MG_DBG_QNAME) print_time(&clk, 4, qname, b->dbg_off, qlen_sum, nt_dbg);
 	gcs[0]->rep_len = rep_len;
 	kfree(b->km, a);
 	kfree(b->km, lc);
 	kfree(b->km, u);
+	if (b->km && seq_cat == 0) mg_tbuf_trim_km(b, opt, 1, qname);
 
 	mg_gchain_set_parent(b->km, opt->mask_level, gcs[0]->n_gc, gcs[0]->gc, opt->sub_diff, 0);
 	mg_gchain_flt_sub(opt->pri_ratio, gi->k * 2, opt->best_n, gcs[0]->n_gc, gcs[0]->gc);
@@ -841,28 +876,44 @@ void mg_map_frag(const mg_idx_t *gi, int n_segs, const int *qlens, const char **
 	mg_gchain_set_mapq(b->km, gcs[0], qlen_sum, mv.n, opt->min_gc_score);
 	nt_dbg = opt->par_align? mg_par_threads(b, opt, qlen_sum) : 1;
 	if ((opt->flag&MG_M_CIGAR) && n_segs == 1) {
-		mg_gchain_cigar(b->km, gi->g, gi->es, seq_cat, gcs[0], qname, opt, nt_dbg);
+		mg_gchain_cigar(b->km, gi->g, gi->es, qseq_cat, gcs[0], qname, opt, nt_dbg);
 		if (!(opt->flag&MG_M_NO_DS))
-			mg_gchain_gen_ds(b->km, gi->g, gi->es, seq_cat, gcs[0]);
+			mg_gchain_gen_ds(b->km, gi->g, gi->es, qseq_cat, gcs[0]);
 	}
-	kfree(b->km, seq_cat);
+	if (gcs[0] && (int64_t)gcs[0]->n_a > 2LL * gcs[0]->n_lc
+		&& !(opt->flag & (MG_M_WRITE_LCHAIN | MG_M_WRITE_MZ))
+		&& !(mg_dbg_flag & MG_DBG_LCHAIN)
+		&& !((opt->flag & MG_M_GGEN) && !(opt->flag & MG_M_CIGAR))) {
+		mg_gchains_t *gt = gcs[0];
+		int32_t j, na = 0;
+		for (j = 0; j < gt->n_lc; ++j) {
+			mg_llchain_t *lj = &gt->lc[j];
+			int32_t off0 = lj->off, cnt0 = lj->cnt;
+			lj->off = na;
+			if (cnt0 == 1) {
+				gt->a[na++] = gt->a[off0];
+			} else if (cnt0 >= 2) {
+				gt->a[na++] = gt->a[off0];
+				gt->a[na++] = gt->a[off0 + cnt0 - 1];
+				lj->cnt = 2;
+			}
+		}
+		gt->n_a = na;
+		if (na > 0) gt->a = (mg128_t*)krealloc(gt->km, gt->a, (size_t)na * sizeof(mg128_t));
+		else { kfree(gt->km, gt->a); gt->a = 0; }
+	}
+	if (seq_cat) kfree(b->km, seq_cat);
 	if (mg_dbg_flag & MG_DBG_QNAME) {
 		print_time(&clk, 5, qname, b->dbg_off, qlen_sum, nt_dbg);
 		kt_for_cpu_ns = 0;
 	}
 
 	if (b->km) {
-		km_stat(b->km, &kmst);
-		if (mg_dbg_flag & MG_DBG_QNAME)
+		if (mg_dbg_flag & MG_DBG_QNAME) {
+			km_stat(b->km, &kmst);
 			fprintf(stderr, "QM\t%s\t%d\tcap=%ld,nCore=%ld,largest=%ld\n", qname, qlen_sum, kmst.capacity, kmst.n_cores, kmst.largest);
-		if (kmst.n_blocks != kmst.n_cores) {
-			fprintf(stderr, "[E::%s] memory leak at %s\n", __func__, qname);
-			abort();
 		}
-		if (kmst.largest > 1U<<28 || (opt->cap_kalloc > 0 && kmst.capacity > opt->cap_kalloc)) {
-			km_destroy(b->km);
-			b->km = km_init();
-		}
+		mg_tbuf_trim_km(b, opt, 1, qname);
 	}
 }
 
